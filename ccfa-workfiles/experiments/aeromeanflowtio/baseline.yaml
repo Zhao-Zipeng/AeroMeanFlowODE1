@@ -1,0 +1,51 @@
+# Planning snapshot from saved/AeroMeanFlowTIO_1/configuration.json; no training launched.
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth
+method: meanflow
+lambda_mf: 0.5
+meanflow_time_embed_dim: 64
+meanflow_time_steps: 50
+meanflow_adaptive_power: 0.2
+meanflow_epsilon: 0.0001
+flow_checkpoint:
+initialization: aero_only
+init_checkpoint:
+cache_dir: flow_targets_v2_full
+diagnostic_dir: outputs/flow_phase7_10B
+save_dir: saved
+run_dir:
+device: cuda:0
+seed: 42
+epochs: 100
+batch_size: 64
+num_workers: 4
+flow_lr: 0.0001
+student_lr: 0.0002
+backbone_mode: full
+backbone_lr: 1e-05
+student_hidden_dim: 256
+k_train: 8
+k_eval: 8
+euler_steps: 4
+lambda_distill: 0.0
+trajectory_weight: 1.0
+trajectory_weighting: harmonic
+score_weight: 1.0
+lambda_rank: 0.1
+lambda_safe: 0.5
+lambda_safe_rank: 0.1
+tau_plan: 0.2
+tau_rank: 0.2
+tau_safe: 0.2
+log_interval: 100
+eval_interval: 1000
+save_interval: 5000
+gradient_interval: 1000
+gradient_batch_size: 2
+progress_bar: true
+wandb_project: AERO-MeanFlowTIO
+wandb_entity:
+wandb_run_name:
+wandb_group:
+wandb_mode: online
+wandb_log_interval: 10
+max_updates: 0

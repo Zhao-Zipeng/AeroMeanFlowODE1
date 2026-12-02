@@ -1,0 +1,201 @@
+# aero environment snapshot exported 2026-09-09.
+# Source: Python 3.10.19, Linux x86_64.
+# Records effective Python package versions, including packages loaded from user site.
+# Conda build-local file:// references have been replaced with name==version pins.
+# This is a Python dependency snapshot, not a complete Conda/binary environment archive.
+# ROS 2 Humble packages under /opt/ros are excluded: install ROS separately for evaluation.
+# NVIDIA driver, CUDA build toolkit, Controller/Simulator, custom ROS messages and
+# compiled project extensions must also be configured/built separately as needed.
+# The source environment reports: pymavlink requires lxml, which is not installed.
+# A normal dependency-resolving pip install may add missing transitive dependencies.
+# Recreate in a NEW environment (requires network access):
+#   conda create -n aero python=3.10.19 pip -y
+#   conda activate aero
+#   python -m pip install -r requirements.txt
+#   python -m pip check
+# No clean-host installation has been performed to validate this snapshot.
+
+# Official index for the installed PyTorch CUDA 12.8 builds.
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+absl-py==2.3.1
+addict==2.4.0
+annotated-types==0.8.0
+asttokens==3.0.1
+attrs==26.1.0
+backports.zstd==1.4.0
+blinker==1.9.0
+Brotli==1.2.0
+catkin-pkg==1.1.0
+catkin-tools==0.9.5
+Cerberus==1.3.8
+certifi==2026.1.4
+cffi==2.0.0
+charset-normalizer==3.4.4
+click==8.3.1
+comm==0.2.3
+ConfigArgParse==1.7.1
+contourpy==1.2.1
+cycler==0.12.1
+dash==3.3.0
+decorator==5.2.1
+distro==1.9.0
+docutils==0.22.4
+empy==4.2
+exceptiongroup==1.3.1
+executing==2.2.1
+fastcrc==0.3.5
+fastjsonschema==2.21.2
+filelock==3.20.0
+Flask==3.1.2
+fonttools==4.61.1
+fsspec==2025.12.0
+google-auth==2.47.0
+google-auth-oauthlib==1.0.0
+grpcio==1.76.0
+h2==4.3.0
+hpack==4.1.0
+hyperframe==6.1.0
+idna==3.11
+importlib_metadata==8.7.1
+importlib_resources==7.1.0
+ipython==8.38.0
+ipywidgets==8.1.8
+itsdangerous==2.2.0
+jedi==0.19.2
+Jinja2==3.1.6
+joblib==1.5.3
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
+jupyter_core==5.9.1
+jupyterlab_widgets==3.0.16
+kconfiglib==14.1.0
+kiwisolver==1.4.9
+Markdown==3.10
+markdown-it-py==4.0.0
+MarkupSafe==2.1.5
+matplotlib==3.8.4
+matplotlib-inline==0.2.1
+mdurl==0.1.2
+mpmath==1.3.0
+narwhals==2.15.0
+nbformat==5.10.4
+nest-asyncio==1.6.0
+netifaces==0.11.0
+networkx==3.4.2
+numpy==1.26.4
+nunavut==2.3.1
+nvidia-cublas-cu12==12.8.3.14
+nvidia-cuda-cupti-cu12==12.8.57
+nvidia-cuda-nvrtc-cu12==12.8.61
+nvidia-cuda-runtime-cu12==12.8.57
+nvidia-cudnn-cu12==9.7.1.26
+nvidia-cufft-cu12==11.3.3.41
+nvidia-cufile-cu12==1.13.0.11
+nvidia-curand-cu12==10.3.9.55
+nvidia-cusolver-cu12==11.7.2.55
+nvidia-cusparse-cu12==12.5.7.53
+nvidia-cusparselt-cu12==0.6.3
+nvidia-nccl-cu12==2.26.2
+nvidia-nvjitlink-cu12==12.8.61
+nvidia-nvtx-cu12==12.8.55
+oauthlib==3.3.1
+open3d==0.18.0
+opencv-python==4.11.0.86
+opentelemetry-api==1.44.0
+packaging==26.2
+pandas==2.3.3
+parso==0.8.5
+pexpect==4.9.0
+pillow==12.0.0
+pkgconfig==1.6.0
+platformdirs==4.9.6
+plotly==6.5.1
+pooch==1.9.0
+prompt_toolkit==3.0.52
+protobuf==7.35.1
+ptyprocess==0.7.0
+pure_eval==0.2.3
+pyasn1==0.6.1
+pyasn1_modules==0.4.2
+pycparser==3.0
+pycryptodome==3.23.0
+pydantic==2.13.4
+pydantic_core==2.46.4
+pydsdl==1.24.3
+Pygments==2.19.2
+pymavlink==2.4.49
+pyparsing==3.3.1
+pyquaternion==0.9.9
+pyros-genmsg==0.5.8
+pyserial==3.5
+PySocks==1.7.1
+python-dateutil==2.9.0.post0
+pytz==2025.2
+pyulog==1.2.2
+PyYAML==6.0.3
+referencing==0.37.0
+requests==2.32.5
+requests-oauthlib==2.0.0
+retrying==1.4.2
+rich==14.0.0
+rospkg==1.6.1
+rpds-py==0.30.0
+rsa==4.9.1
+ruamel.yaml==0.17.21
+ruamel.yaml.clib==0.2.15
+scikit-build==0.18.1
+scikit-learn==1.3.2
+scipy==1.11.4
+sentry-sdk==2.68.0
+six==1.17.0
+stack-data==0.6.3
+sympy==1.14.0
+tensorboard==2.14.0
+tensorboard-data-server==0.7.2
+threadpoolctl==3.6.0
+tomli==2.3.0
+torch==2.7.0+cu128
+torchvision==0.22.0+cu128
+tqdm==4.67.1
+traitlets==5.14.3
+triton==3.3.0
+typeguard==4.4.4
+typing_extensions==4.15.0
+typing-inspection==0.4.4
+tzdata==2026.2
+urllib3==2.6.3
+wandb==0.28.2
+wcwidth==0.2.14
+Werkzeug==3.1.5
+widgetsnbextension==4.0.15
+zipp==3.23.0
+
+# Effective packages originally loaded from ~/.local (included above):
+# attrs==26.1.0
+# catkin-tools==0.9.5
+# Cerberus==1.3.8
+# cffi==2.0.0
+# fastcrc==0.3.5
+# importlib_resources==7.1.0
+# jsonschema==4.26.0
+# jsonschema-specifications==2025.9.1
+# kconfiglib==14.1.0
+# mpmath==1.3.0
+# nunavut==2.3.1
+# packaging==26.2
+# pandas==2.3.3
+# pkgconfig==1.6.0
+# pycparser==3.0
+# pycryptodome==3.23.0
+# pydsdl==1.24.3
+# pymavlink==2.4.49
+# pyros-genmsg==0.5.8
+# pyserial==3.5
+# python-dateutil==2.9.0.post0
+# pyulog==1.2.2
+# referencing==0.37.0
+# rpds-py==0.30.0
+# sympy==1.14.0
+# typing_extensions==4.15.0
+# tzdata==2026.2

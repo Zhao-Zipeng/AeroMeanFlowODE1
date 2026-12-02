@@ -1,0 +1,47 @@
+# AERO-Flow: 纯 FM Teacher + 同时输出 e/c 的单步 Student。
+# 未列出的选项使用 aero_flow_config.py 中的默认值。
+# CLI 显式参数覆盖本文件；先合并，再校验。--check-config 可打印最终生效值。
+# 不要在此重复放入 ws/wc/wg 等物理成本参数，它们仍属于 traj_opt.yaml 并绑定缓存。
+
+# 1. 输入身份与保存位置：只加载冻结 AERO，新增两个网络都从随机初始化开始。
+initialization: aero_only  # Flow 和 Student 均随机初始化，从头训练
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth
+flow_checkpoint: null  # 默认不加载任何旧 Flow checkpoint
+cache_dir: flow_targets_v2_full  # 已生成的目标标签；训练只读，不重新生成
+diagnostic_dir: outputs/flow_phase7_10B  # 固定 train400/val200 与 K=8 noise，不是模型权重
+save_dir: saved  # 自动编号：saved/AeroFlow_0、saved/AeroFlow_1……
+run_dir: null    # 通常无需设置；非 null 时使用指定的新目录
+
+# 2. 训练规模：一个 iteration 先更新 Teacher，再更新 Student，global_step 只加 1。
+device: cuda:0  # 正式入口不支持 CPU 回退；多卡时这是可见设备内的编号
+epochs: 5  # 总轮数（续训不是额外增加 5 轮）
+batch_size: 64  # B=64，K_train=4 时每批计算 64*15*4 条 Student 轨迹
+flow_lr: 0.0001  # 纯 FM Teacher Adam
+student_lr: 0.0002  # e/c/c_safe 共用一个 Student Adam
+k_train: 4  # 每个 primitive 的 Student 候选数及配对 Teacher 采样数
+k_eval: 8  # 可用 --k-eval 覆盖；固定噪声按候选数取前缀或确定性补充
+euler_steps: 4  # Teacher 积分步数；Student 是一次前向，不执行这 4 步
+
+# 3. Student 总目标 = distill 系数*蒸馏 + trajectory 系数*规划 + score 系数*评分系统。
+lambda_distill: 1.0  # raw normalized e 的 MSE，Teacher 目标 detach
+trajectory_weight: 1.0  # 真正的可微 YOPOLoss，不是预测 c 的均值
+score_weight: 1.0  # 下面整个 score_system 的外层系数
+lambda_rank: 0.1  # score_system 中的总成本 listwise 排序系数
+lambda_safe: 0.5  # 辅助安全回归系数，不改变真实避障成本的 wc
+lambda_safe_rank: 0.1  # 辅助安全排序系数；c_safe 推理时不重复加到 c
+tau_plan: 0.2  # primitive 内 K 候选 SoftMin 温度；权重 detach，成本保留梯度
+tau_rank: 0.2  # 全部 15*K 候选总成本排序温度
+tau_safe: 0.2  # 全部 15*K 候选安全成本排序温度
+
+# 4. 未列出的运行默认值：seed=42、num_workers=4、student_hidden_dim=256。
+# log_interval=100、eval_interval=1000、save_interval=5000、gradient_interval=1000。
+# gradient_batch_size=2、max_updates=0（不截断）；均可在 YAML 添加同名字段修改。
+progress_bar: true  # TTY 下显示总/epoch/验证进度和 ETA；可 --no-progress 关闭
+
+# W&B 默认只记录核心 train/val loss；细分损失和其他诊断仍保存在本地 JSON。
+wandb_project: AERO-Flow  # 覆盖 Python 类默认项目名；以 --check-config 输出为准
+wandb_entity: null  # null 使用登录账号默认空间；不在此填写 API key
+wandb_run_name: null  # null 自动使用保存目录名 AeroFlow_N
+wandb_group: null  # 可给多组对照实验设置同一分组名
+wandb_mode: online  # online / offline / disabled
+wandb_log_interval: 10  # 按样本数汇总窗口均值；设为 1 可记录每个 iteration

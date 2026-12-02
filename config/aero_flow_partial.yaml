@@ -1,0 +1,11 @@
+# AERO-Flow 部分解冻配置；--check-config 可检查最终生效值，不会开始训练。
+# 不使用 extends：加载器只读本文件，未列字段来自 AeroFlowConfig 类默认值，
+# 并不会再读取 aero_flow.yaml。例如 student_lr 默认 3e-4，而 aero_flow.yaml 为 2e-4；
+# 对照实验需显式传 --student-lr 0.0002 等参数，并用 --check-config 核对。
+# 复用完整 Student 权重开新实验时，显式传 --init-checkpoint saved/AeroFlow_6/best.pt。
+# 不传 --init-checkpoint 时沿用默认 aero_only：加载原 AERO，Teacher/Student 随机初始化。
+
+backbone_mode: partial  # ResNet layer4 + output_layer + fusion_moe；旧 yopo_head 始终冻结
+backbone_lr: 0.00001    # Student optimizer 中主干参数组的学习率；不改变 flow_lr/student_lr
+k_train: 8             # 每个观测训练 15*8=120 个 Student 候选
+k_eval: 8              # 固定诊断集也使用 120 个候选；ROS 评测另传 --num-samples 8

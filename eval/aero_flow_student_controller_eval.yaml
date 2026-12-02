@@ -1,0 +1,70 @@
+# 当前统一训练 Student；只需要 saved/AeroFlow_N/*.pt 或 epochN.pth 一份权重。
+# 旧 aero_flow_controller_eval.yaml 保留给旧多步 Flow + 独立 CostHead，勿混用。
+experiment:
+  output_dir: outputs/aero_flow_student_controller_benchmark
+  seed: 0
+  trials_per_scene: 20       # 4 个场景各 20 轮，共 80 轮；每轮完整重启仿真
+  resume: true              # 相同权重内容/参数才能续测，可增加 trials_per_scene
+
+scenes:
+  - {name: cave, map_index: 4}
+  # 沿用 AERO 的自由起点；forest 的 (0,0,2) 距障碍仅约 0.434 m。
+  - {name: forest, map_index: 8}
+  - {name: Pillar, map_index: 1}
+  - {name: wall, map_index: 3}
+
+flight:
+  start: [0.0, 0.0, 2.0]
+  goal: [100.0, 0.0, 2.0]
+  arrival_radius_m: 5.0      # 同时传入 Student 与评测器，不是精确到达目标点
+  timeout_sec: 60.0          # 从首次运动开始计算飞行墙钟时间，中途悬停不暂停
+  startup_timeout_sec: 180.0 # 规划器加载、预热及等待首次运动的独立上限
+  planner_engagement_delay_sec: 2.0  # 兼容旧配置；现已不参与计时
+  motion_speed_threshold_mps: 0.005
+
+metrics:
+  collision_radius_m: 0.50  # 机体中心到模拟器镜像点云的距离 <= 0.5 m 视作碰撞
+  map_wait_timeout_sec: 40.0
+  odom_wait_timeout_sec: 30.0
+  terminate_on_collision: false  # 碰撞后仍记录到到达/超时，但 success 必须为 0
+  terminate_on_safety_hold: false # Student 不使用旧 Flow 的 safety gate
+  safety_hold_timeout_sec: 5.0
+
+planner:
+  mode: student
+  selection_policy: student_min_cost # 全部 15*K 候选按 Student 的 c 取最小
+  device: cuda:0
+  num_samples: 8
+  noise_mode: fresh         # 每帧新噪声；每轮种子由 experiment.seed/场景/map/trial 派生
+  ctrl_topic: /so3_control/pos_cmd
+  ctrl_dt_sec: 0.02
+  sensor_timeout_sec: 0.5
+  pitch_angle_deg: 0.0
+  plan_from_reference: false
+  world_frame: world
+
+runtime:
+  preflight_timeout_sec: 30.0
+  preflight_stable_duration_sec: 3.0
+  preflight_position_tolerance_m: 0.15
+  preflight_speed_threshold_mps: 0.08
+  inter_trial_settle_sec: 3.0  # 每轮进程停止后额外等待，给资源释放和 ROS 节点退出留出时间
+  reject_existing_nodes: true
+  record_rosbag: true
+  rosbag_storage: sqlite3
+  rosbag_topics: [/sim/odom]
+  use_rviz: false            # 正式测速建议关闭；--rviz 会同时打开轨迹可视化
+  rviz_config: aero.rviz
+
+simulator:
+  # 相对路径以仓库根目录为准；不修改 Controller/Simulator 原始配置。
+  controller_root: ../Controller/src
+  sensor_root: ../Simulator/src
+  dataset_root: ../DATASET
+  sensor_config_template: ../Simulator/src/config/config.yaml
+  controller_command: [ros2, launch, so3_quadrotor_simulator, simulator_attitude_control.launch.py]
+  sensor_command: [ros2, run, sensor_simulator, sensor_simulator_cuda]
+  odom_topic: /sim/odom
+  depth_topic: /depth_image
+  map_topic: /mock_map
+  planner_status_topic: /aero_flow/planner_status

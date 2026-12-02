@@ -1,0 +1,71 @@
+# AERO-MeanFlow：一个生成 head 联合学习分布、优化轨迹、预测成本。
+# 无独立 FM Teacher、蒸馏损失或新增越界损失；物理解码保留原 clamp(-1,1)。
+# 生效顺序：aero_flow_config.py 类默认值 < 本 YAML < 命令行显式覆盖。
+# 命令行把下划线换成连字符，例如 --k-train 4、--backbone-mode partial。
+# python train_aero_flow.py --config config/aero_meanflow.yaml --check-config 仅打印最终配置。
+
+# 1. 模型和数据来源。缓存绑定原 AERO checkpoint 和物理成本配置，不能随意替换。
+method: meanflow  # 选择新训练分支；distill 才是旧 FM Teacher + Student
+initialization: aero_only  # 加载原 AERO，新 MeanFlow head 初始化；不支持 Teacher warm_start
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth  # 同时确定缓存来源和原始评估基线
+cache_dir: flow_targets_v2_full  # 只读 Target V2：每个 primitive 的目标、权重及有效 mask
+diagnostic_dir: outputs/flow_phase7_10B  # 固定 train400/val200 样本清单和评估噪声
+save_dir: saved  # harmonic 自动创建 AeroMeanFlowTIO_1、_2…；W&B 默认使用同名 run
+# flow_checkpoint: null  # MeanFlow 没有 Teacher，必须保持 null
+# init_checkpoint: null  # 同结构 MeanFlow 权重初始化新实验；不恢复 Adam/进度，与 --resume 互斥
+# run_dir: null  # 如指定，则用该完整新目录；必须尚不存在
+
+# 2. 训练规模。B 是观测数，P=15 是方向数，K 是每个方向的候选数。
+device: cuda:0  # 正式训练需要 CUDA；编号相对于 CUDA_VISIBLE_DEVICES
+seed: 42  # 初始化和训练采样种子；不改变缓存中已确定的观测状态
+epochs: 5  # 总 epoch 数；--resume 后也是总数，而非再额外训练这么多轮
+batch_size: 64  # 当前 K=8 时每批规划 B*15*K=7680 条轨迹；减小 B 可节省显存
+num_workers: 4  # CPU 数据加载进程数；0 适合定位数据读取报错
+backbone_mode: full  # frozen: 全冻结；partial: layer4/output_layer/MoE；full: 图像主干/MoE
+# 三种模式均冻结原 yopo_head 和 BN 运行统计；full/partial 允许选定参数接受三项 loss 的梯度。
+backbone_lr: 0.00001  # 未显式设置时采用类默认值 1e-5；仅在主干解冻时使用
+student_hidden_dim: 256  # MeanFlow 共享三层 MLP 的宽度；student 是兼容旧接口保留的命名
+student_lr: 0.00001  # MeanFlow 共享层、时间编码及 e/c/c_safe 分支共用的 Adam 学习率
+k_train: 8  # t=1 时每个 primitive 的训练候选数；分布监督仍只抽一个缓存目标
+k_eval: 8  # 固定验证时每个 primitive 的候选数；选优范围是全部 15*K 个候选
+
+# 3. MeanFlow 分布监督：t=0 是目标数据，t=1 是噪声；t 不是物理飞行时间。
+meanflow_time_embed_dim: 64  # 时间编码宽度，必须是 >=2 的偶数；会影响网络参数形状
+meanflow_time_steps: 0  # 0: 连续 U[0,1)；N>0: 从 {1/N,...,1} 抽样；不是推理步数
+meanflow_adaptive_power: 0.2  # loss 权重 (MSE+epsilon)^(-power)，权重 detach；0 退化为 MSE
+meanflow_epsilon: 0.0001  # 自适应权重的数值稳定常数，必须 >0；不是高斯噪声幅度
+
+# 4. 唯一总目标的三个外层系数：lambda_mf*MF + trajectory_weight*轨迹 + score_weight*评分系统。
+# 增大某项系数会加强相应梯度；三个系数等于 1 不表示三项梯度大小相等。
+lambda_mf: 1.0  # 缓存条件分布的 MeanFlow identity 监督强度
+lambda_distill: 0.0  # 仅旧 distill 分支使用；MeanFlow 不读取此项来构造蒸馏
+trajectory_weight: 1.0  # 真实可微轨迹成本的外层系数，作用于生成的 t=1 终端
+trajectory_weighting: harmonic  # 每方向按成本升序使用归一化 1/rank；softmin 为原方法对照
+score_weight: 1.0  # 整个评分系统的外层系数；评分标签来自 detach 后的真实成本
+# flow_lr、euler_steps 同样只用于旧路径；在 MeanFlow 中修改它们不会改变生成过程。
+
+# 5. 评分系统内部权重。c 预测总成本，c_safe 辅助预测安全成本，推理不相加。
+lambda_rank: 0.1  # 全部 15*K 候选的总成本 listwise 排序项
+lambda_safe: 0.5  # 安全成本预测回归项；不是物理避障权重 wc
+lambda_safe_rank: 0.1  # 全部候选的安全成本排序项
+tau_plan: 0.2  # 仅 softmin 对照使用的规划温度；harmonic 不使用此参数
+tau_rank: 0.2  # 总成本排序分布的温度；用于真实/预测成本转概率
+tau_safe: 0.2  # 安全成本排序分布的温度；三种温度均必须 >0
+# 真实成本 ws/wc/wg、轨迹时长和物理尺度属于 traj_opt.yaml，并与缓存身份绑定。
+
+# 6. 运行和日志。以下间隔以 global_step/iteration 为单位，不是 epoch。
+# log_interval: 100  # 终端打印核心 loss 的间隔
+# eval_interval: 1000  # 固定 train400/val200 验证；初始化与训练结束还会额外验证
+# save_interval: 5000  # 当前仅触发 JSON 日志落盘；不是每隔此步数保存模型
+# 模型在 best 改善、每完整 20 轮及训练结束时保存，并导出推理权重。
+# gradient_interval: 1000  # MFI 与轨迹梯度冲突诊断；W&B 精简后仍在本地记录
+# gradient_batch_size: 2  # 梯度诊断观测数，影响诊断开销，不改变正式 batch_size
+# max_updates: 0  # 0 不截断；正数限制全局总步数，resume 时不是额外步数
+progress_bar: true  # 动态进度条；命令行 --no-progress-bar 关闭，非 TTY 自动关闭
+wandb_project: AERO-MeanFlowTIO  # TIO 独立 W&B project；首次 online 运行时自动创建
+# wandb_entity: null  # W&B 用户/团队；null 使用账号默认空间
+# wandb_run_name: null  # null 使用新实验目录名，也可 --wandb-run-name 自定义
+# wandb_group: null  # 多个对照实验的分组名称
+wandb_mode: online  # online 联网上传；offline 本地缓存待同步；disabled 不启动 W&B
+wandb_log_interval: 10  # 训练 loss 按实际样本数汇总窗口均值；1 表示每个 iteration
+# 默认 W&B 仅显示 train/val 核心 loss + smooth/safe/goal；完整指标仍写本地 JSON。

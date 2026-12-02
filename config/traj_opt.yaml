@@ -1,0 +1,89 @@
+# IMPORTANT: velocity in testing (modifiable)
+velocity: 6.0
+
+# Flow training currently supports frozen-representation L_FM only.
+use_flow_matching: false
+flow:
+  freeze_backbone: true
+  learning_rate: 0.001
+  cache_dir: flow_targets
+  num_samples_train: 4
+  num_samples_test: 8
+  num_steps: 4
+  hidden_dim: 256
+  time_embed_dim: 64
+  primitive_embed_dim: 32
+  target_num: 8
+  target_seed_num: 64
+  target_preselect_num: 20
+  fm_weight: 1.0
+  plan_weight: 0.1
+  cost_weight: 1.0
+  plan_temperature: 0.2
+  target_temperature: 0.5
+  target_uniform_mix: 0.2
+  warmup_epochs: 5
+  unsafe_penalty: 10.0
+
+flow_target:
+  seed_num: 64
+  preselect_num: 20
+  target_num_max: 8
+  seed_ratio: {aero: 0.25, anchor: 0.25, sobol: 0.50}
+  aero_noise_scale: {angle: 0.25, radius: 0.20, velocity: 0.30, acceleration: 0.30}
+  anchor_noise_scale: {angle: 0.40, radius: 0.35, velocity: 0.40, acceleration: 0.40}
+  diversity_alpha: 0.20
+  target_temperature: 0.50
+  uniform_mix: 0.20
+  observation_seed: 42
+  generation_seed: 42
+  evaluation_chunk_size: 4
+
+# IMPORTANT: vel_max and acc_max in training
+# not the actual values in testing, ensure consistency between testing and training, please refer to ../policy/primitive.py
+vel_max_train: 6.0
+acc_max_train: 6.0
+
+# IMPORTANT: weight of costs for unit speed (can be visualized in tensorboard)
+wg: 0.1    # guidance
+ws: 10.0   # smoothness
+wc: 0.1    # collision
+
+# dataset
+dataset_path: "../DATASET"
+image_height: 96
+image_width: 160
+
+# trajectory and primitive param (Note: traj_time = 2 * radio / vel_max) (can be visualized in rviz)
+horizon_num: 5
+vertical_num: 3
+horizon_camera_fov: 90.0
+vertical_camera_fov: 60.0
+horizon_anchor_fov: 30.0
+vertical_anchor_fov: 30.0
+radio_range: 5.0    # planning horizon: 2 * radio_range
+radio_num: 1        # only support 1 currently
+
+# safety penalties
+d0: 1.2
+r: 0.6
+
+# distribution for unit state sampling (can be visualized by 'python ./policy/yopo_dataset.py')
+vx_mean_unit: 0.4
+vy_mean_unit: 0.0
+vz_mean_unit: 0.0
+vx_std_unit: 2.0
+vy_std_unit: 0.45
+vz_std_unit: 0.3
+ax_mean_unit: 0.0
+ay_mean_unit: 0.0
+az_mean_unit: 0.0
+ax_std_unit: 0.5
+ay_std_unit: 0.5
+az_std_unit: 0.3
+goal_pitch_std: 10.0  # clip goal_length to: 2 * radio_range; 10% probability [0, 2 * radio_range]
+goal_yaw_std: 20.0
+
+# extend the map to avoid trajectory exceeding bounds (especially in z-axis) and treating the sky outside the map as obstacle
+map_expand_min: [0, 0, 0.2]
+map_expand_max: [0, 0, 6.0]

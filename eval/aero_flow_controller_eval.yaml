@@ -1,0 +1,63 @@
+# LEGACY: 多步 Flow + 独立 CostHead；当前单步 Student 请使用
+# aero_flow_controller_benchmark.py + aero_flow_student_controller_eval.yaml。
+# Real-dynamics closed-loop evaluation using the same controller, sensor,
+# scenes, starts, goals, and metrics as the original AERO benchmark.
+experiment:
+  output_dir: outputs/aero_flow_controller_benchmark
+  seed: 0
+  trials_per_scene: 20
+  resume: true
+
+scenes:
+  - {name: cave, map_index: 0}
+  - {name: forest, map_index: 0, start: [1.0, -0.5, 2.0]}
+  - {name: Pillar, map_index: 0}
+  - {name: wall, map_index: 0}
+
+flight:
+  start: [0.0, 0.0, 2.0]
+  goal: [100.0, 0.0, 2.0]
+  arrival_radius_m: 5.0
+  timeout_sec: 60.0
+  planner_engagement_delay_sec: 2.0
+  motion_speed_threshold_mps: 0.005
+
+metrics:
+  collision_radius_m: 0.50
+  map_wait_timeout_sec: 40.0
+  odom_wait_timeout_sec: 30.0
+  terminate_on_collision: false
+  terminate_on_safety_hold: false
+  safety_hold_timeout_sec: 5.0
+
+planner:
+  mode: flow
+  num_experts: 8
+  ctrl_topic: /so3_control/pos_cmd
+  flow_checkpoint: outputs/flow_phase8_plan/flow_plan_best.pt
+  cost_checkpoint: outputs/flow_phase11_safety_cost/safety_cost_best.pt
+  selection_policy: cost_head_only
+
+runtime:
+  preflight_timeout_sec: 30.0
+  preflight_stable_duration_sec: 3.0
+  preflight_position_tolerance_m: 0.15
+  preflight_speed_threshold_mps: 0.08
+  inter_trial_settle_sec: 1.0
+  reject_existing_nodes: true
+  record_rosbag: true
+  rosbag_storage: sqlite3
+  rosbag_topics: [/sim/odom]
+  use_rviz: false
+  rviz_config: aero.rviz
+
+simulator:
+  controller_root: ../Controller/src
+  sensor_root: ../Simulator/src
+  dataset_root: ../DATASET
+  sensor_config_template: ../Simulator/src/config/config.yaml
+  controller_command: [ros2, launch, so3_quadrotor_simulator, simulator_attitude_control.launch.py]
+  sensor_command: [ros2, run, sensor_simulator, sensor_simulator_cuda]
+  odom_topic: /sim/odom
+  map_topic: /mock_map
+  planner_status_topic: /aero_flow/planner_status
