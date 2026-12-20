@@ -27,9 +27,12 @@ def parser():
     # 不传 --config 时仍用旧 aero_flow.yaml；训练 MeanFlow 要显式指定新配置。
     result.add_argument("--config", default=str(ROOT / "config/aero_flow.yaml"))
     result.add_argument("--resume", default=None, help="本流程 checkpoint；续训默认自动创建下一个编号目录")
-    choices = {"method": ("distill", "meanflow"), "initialization": ("warm_start", "aero_only"),
+    choices = {"method": ("distill", "meanflow", "sde_meanflow"), "initialization": ("warm_start", "aero_only"),
                "trajectory_weighting": ("softmin", "harmonic"),
                "backbone_mode": ("frozen", "partial", "full"),
+               "sde_diffusion_mode": ("zero", "fixed", "learned"),
+               "sde_terminal_mode": ("jvp", "zero_jvp"),
+               "depth_input_mode": ("linear", "log_metric"),
                "wandb_mode": ("online", "offline", "disabled")}
     # fields 逐项读取配置类，所以新增配置字段后一般不用再手写一个命令行参数。
     for field in fields(AeroFlowConfig):

@@ -1,0 +1,115 @@
+# AeroDualFlow V14_seq（冻结 V7_final 90.0% 底座 + 零初始化 4 帧时空残差适配器 temporal_only）：
+# 设计目标：
+#   1) 100% 保留已验证三场景 90.0%（92% / 86% / 92%，0/135 爬高）的 V7_final 视觉编码器、
+#      多尺度融合、空间自注意力以及 SDE 生成/独立评分头（全部冻结，绝不遗忘 <2m 近障恢复能力）
+#   2) 仅训练约 3.5 万参数的 PoseAwareTemporalMemory（spatiotemporal 15->60 全时空交叉注意力，
+#      out_proj 零初始化，第 0 步输出严格等价于 V7_final），在 20.2 万条高速 4 帧序列上学习跨帧障碍追踪残差
+#   3) 配合 temporal_history_dropout=0.3 + weight_decay=1e-3 + 20 epochs Cosine LR + EMA(0.999)，
+#      杜绝 17.4x 背图过拟合与因果混淆，形成最干净的“单帧 V7_final vs 多帧 V14_seq”论文消融对照
+#
+# 快速核对配置：python train_aero_flow.py --config config/aero_dual_flow_v14_seq.yaml --check-config
+
+method: sde_meanflow
+initialization: aero_only
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth
+init_checkpoint: saved/AeroDualFlow_7/final_inference.pt
+sequence_dataset_dir: /home/zp/AERO/AERO_FLOW/YOPO_Sequence_Dataset
+cache_dir: flow_targets_seq_6mps_v1
+diagnostic_dir: flow_targets_seq_6mps_v1/diagnostics
+save_dir: saved
+
+device: cuda:0
+seed: 42
+epochs: 20
+batch_size: 64
+num_workers: 6
+backbone_mode: frozen
+backbone_train_bn: false
+backbone_lr: 0.00001
+student_hidden_dim: 256
+student_lr: 0.0001
+weight_decay: 0.001
+lr_schedule: cosine
+lr_min_ratio: 0.05
+lr_warmup_steps: 500
+ema_decay: 0.999
+k_train: 8
+k_eval: 8
+
+# 与 V7_final 100% 对齐的 3D 视觉结构 + 4 帧时空记忆残差适配器（temporal_only: true）
+depth_input_mode: log_metric
+use_multiscale_depth: true
+use_spatial_context: true
+lambda_edge_aux: 0.0
+edge_aux_sobel_weight: 1.0
+temporal_frames: 4
+temporal_num_heads: 4
+temporal_attention_mode: spatiotemporal
+temporal_history_dropout: 0.3
+temporal_only: true
+sequence_min_speed_mps: 2.5
+
+# 远端条件单步 MeanFlow-JVP（与 V7_final 一致）
+meanflow_time_embed_dim: 64
+meanflow_time_steps: 50
+meanflow_adaptive_power: 0.2
+meanflow_epsilon: 0.0001
+
+# 近端 0.10s 收缩式局部动作 SDE 管 + V7 独立评分头（与 V7_final 严格对齐，全部冻结）
+sde_hidden_dim: 128
+sde_lookahead_dt: 0.10
+sde_rho: 1.0
+sde_sigma_init: 1.0
+sde_gain_min: 0.1
+sde_gain_max: 3.0
+sde_beta: 0.2
+sde_diffusion_mode: learned
+sde_terminal_mode: jvp
+decoupled_critic: true
+sde_cost_quantile: 0.5
+sde_cost_drift_weight: 0.5
+sde_cost_diff_weight: 0.5
+sde_anchor_noise_std: 0.3
+sde_anchor_noise_prob: 0.5
+sde_anchor_decay: 0.3
+depth_noise_std: 0.015
+depth_dropout_prob: 0.03
+state_vel_noise_std: 0.1
+
+# 联合损失外层权重（与 V7_final 一致）
+lambda_mf: 0.5
+lambda_distill: 0.0
+trajectory_weight: 1.5
+trajectory_weighting: harmonic
+score_weight: 1.0
+score_underestimate_weight: 2.0
+lambda_sde_drift: 1.0
+lambda_sde_diff: 0.2
+lambda_sde_follow: 2.5
+lambda_disp: 0.1
+disp_tau: 0.5
+vertical_goal_weight: 0.03
+vertical_goal_deadzone_m: 0.0
+lambda_oor: 0.05
+oor_margin: 0.95
+
+# 评分系统内部权重
+lambda_rank: 0.1
+lambda_safe: 0.5
+lambda_safe_rank: 0.1
+tau_plan: 0.2
+tau_rank: 0.2
+tau_safe: 0.2
+
+log_interval: 500
+eval_interval: 2500
+best_selection_metric: safety_score_guarded
+save_interval: 10000
+gradient_interval: 5000
+gradient_batch_size: 2
+progress_bar: true
+
+wandb_project: AERO-DualFlow
+wandb_mode: online
+wandb_log_interval: 10
+max_updates: 0

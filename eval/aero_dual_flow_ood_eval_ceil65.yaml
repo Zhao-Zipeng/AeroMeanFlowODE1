@@ -1,0 +1,72 @@
+# AeroDualFlow 三场景 OOD 闭环评测配置（forest / dense_clutter / inclines，对齐 AERO-MPPI Fig. 5）。
+# 地图目录指向 data_process/comparison/maps（起点与镜像终点均已通过 >2.6 m 障碍净空硬校验，碰撞阈值 0.50 m）。
+# 使用示例：
+#   python eval/aero_flow_controller_benchmark.py --config eval/aero_dual_flow_ood_eval.yaml \
+#     --checkpoint saved/AeroDualFlow_1/best_inference.pt --output-dir outputs/aero_dual_flow_ood/AeroDualFlow_1
+experiment:
+  output_dir: outputs/aero_dual_flow_ood_benchmark
+  seed: 0
+  trials_per_scene: 20       # 3 个场景各 20 轮，共 60 轮；可按 --trials-per-scene 50 覆盖
+  resume: true
+
+scenes:
+  - {name: forest, map_index: 0}
+  - {name: dense_clutter, map_index: 0}
+  - {name: inclines, map_index: 0}
+
+flight:
+  start: [0.0, 0.0, 2.0]
+  goal: [100.0, 0.0, 2.0]
+  arrival_radius_m: 5.0
+  timeout_sec: 60.0
+  startup_timeout_sec: 180.0
+  planner_engagement_delay_sec: 2.0
+  motion_speed_threshold_mps: 0.005
+
+metrics:
+  collision_radius_m: 0.50  # 机体中心到模拟器镜像点云距离 <= 0.50 m 判定碰撞
+  map_wait_timeout_sec: 40.0
+  odom_wait_timeout_sec: 30.0
+  terminate_on_collision: false
+  terminate_on_safety_hold: false
+  safety_hold_timeout_sec: 5.0
+
+planner:
+  mode: student
+  selection_policy: student_min_cost
+  device: cuda:0
+  num_samples: 8
+  noise_mode: fresh
+  deterministic_sde: true   # AeroDualFlow 最佳部署模式：近端零噪声收缩确定性动作 + 远端条件 MeanFlow 多模态展开
+  ctrl_topic: /so3_control/pos_cmd
+  ctrl_dt_sec: 0.02
+  sensor_timeout_sec: 0.5
+  pitch_angle_deg: 0.0
+  plan_from_reference: false
+  world_frame: world
+
+runtime:
+  preflight_timeout_sec: 30.0
+  preflight_stable_duration_sec: 3.0
+  preflight_position_tolerance_m: 0.15
+  preflight_speed_threshold_mps: 0.08
+  inter_trial_settle_sec: 3.0
+  max_preflight_retries: 3
+  reject_existing_nodes: true
+  record_rosbag: true
+  rosbag_storage: sqlite3
+  rosbag_topics: [/sim/odom]
+  use_rviz: false
+  rviz_config: aero.rviz
+
+simulator:
+  controller_root: ../Controller/src
+  sensor_root: ../Simulator/src
+  dataset_root: data_process/comparison/maps_ceil65
+  sensor_config_template: ../Simulator/src/config/config.yaml
+  controller_command: [ros2, launch, so3_quadrotor_simulator, simulator_attitude_control.launch.py]
+  sensor_command: [ros2, run, sensor_simulator, sensor_simulator_cuda]
+  odom_topic: /sim/odom
+  depth_topic: /depth_image
+  map_topic: /mock_map
+  planner_status_topic: /aero_flow/planner_status

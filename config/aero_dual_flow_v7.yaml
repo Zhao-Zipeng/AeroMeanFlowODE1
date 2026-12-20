@@ -1,0 +1,111 @@
+# AeroDualFlow V7（单帧架构级重构：强几何空间表征 + 解耦轨迹感知评分头 + SDE 与观测双重扰动 + 150ep Cosine/EMA）：
+# - 表征升级：
+#   1) 3 通道 Log-Metric 深度 + 解锁主干 BN 统计量 (backbone_train_bn: true, backbone_lr: 5e-5)
+#   2) MultiScaleDepthFusion：从 ResNet layer2 (12x20) & layer3 (6x10) 回流 Max+Avg 池化细杆特征
+#   3) SpatialContextEncoder：fusion_moe 后 15-token Pre-LN 跨空间自注意力，打通 15 方向全局视野
+#   4) 训练期 Edge-Aware 轮廓去噪辅助头 + Dispersive Loss（部署零开销）
+# - 架构解耦：
+#   5) decoupled_critic: true -> 独立 TrajectoryCriticHead，直接接收 [condition, e.detach(), (pT,vT,aT), Poly5 三中途点 p(0.25/0.50/0.75T), u]
+#      配合 score_underestimate_weight=2.0 根治生成-评分打架与 120 候选乐观偏置，同时向视觉表征回传几何安全梯度
+# - SDE + 双重扰动：
+#   6) 完整保留 Action-Local SDE 动作管 + 收缩锚点扰动 (std=0.3, prob=0.5, decay=0.3)
+#   7) 新增训练期物理一致的观测扰动 (depth_noise_std=0.015, depth_dropout_prob=0.03, state_vel_noise_std=0.10)
+# - 3D 规划约束与收敛：
+#   8) vertical_goal_weight=0.03 + lambda_oor=0.05 + 150ep Cosine LR + EMA(0.999) + 每 20 轮快照留档
+#
+# 快速核对配置：python train_aero_flow.py --config config/aero_dual_flow_v7.yaml --check-config
+
+method: sde_meanflow
+initialization: aero_only
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth
+cache_dir: flow_targets_v2_full
+diagnostic_dir: outputs/flow_phase7_10B
+save_dir: saved
+
+device: cuda:0
+seed: 42
+epochs: 150
+batch_size: 64
+num_workers: 6
+backbone_mode: full
+backbone_train_bn: true
+backbone_lr: 0.00005
+student_hidden_dim: 256
+student_lr: 0.0002
+lr_schedule: cosine
+lr_min_ratio: 0.05
+lr_warmup_steps: 1000
+ema_decay: 0.999
+k_train: 8
+k_eval: 8
+
+# 表征层架构升级（3ch Log-Metric + 多尺度细杆回流 + 15-token 空间自注意力 + 训练期轮廓去噪辅助头）
+depth_input_mode: log_metric
+use_multiscale_depth: true
+use_spatial_context: true
+lambda_edge_aux: 0.2
+edge_aux_sobel_weight: 1.0
+temporal_frames: 1
+
+# 远端条件单步 MeanFlow-JVP（保留远端残差多模态）
+meanflow_time_embed_dim: 64
+meanflow_time_steps: 50
+meanflow_adaptive_power: 0.2
+meanflow_epsilon: 0.0001
+
+# 近端 0.10s 收缩式局部动作 SDE 管 + 解耦轨迹感知评分头 + 双重扰动
+sde_hidden_dim: 128
+sde_lookahead_dt: 0.10
+sde_rho: 1.0
+sde_sigma_init: 1.0
+sde_gain_min: 0.1
+sde_gain_max: 3.0
+sde_beta: 0.2
+sde_diffusion_mode: learned  # zero / fixed / learned
+sde_terminal_mode: jvp       # jvp / zero_jvp
+decoupled_critic: true       # 独立 TrajectoryCriticHead，直接输入 3D 物理终点与 3 个 Poly5 中途点
+sde_cost_quantile: 0.5
+sde_cost_drift_weight: 0.5
+sde_cost_diff_weight: 0.5
+sde_anchor_noise_std: 0.3
+sde_anchor_noise_prob: 0.5
+sde_anchor_decay: 0.3
+depth_noise_std: 0.015
+depth_dropout_prob: 0.03
+state_vel_noise_std: 0.10
+
+# 联合损失外层权重
+lambda_mf: 0.5
+lambda_distill: 0.0
+trajectory_weight: 1.5
+trajectory_weighting: harmonic
+score_weight: 1.0
+score_underestimate_weight: 2.0
+lambda_sde_drift: 1.0
+lambda_sde_diff: 0.2
+lambda_sde_follow: 2.5
+lambda_disp: 0.1
+disp_tau: 0.5
+vertical_goal_weight: 0.03
+lambda_oor: 0.05
+oor_margin: 0.95
+
+# 评分系统内部权重
+lambda_rank: 0.1
+lambda_safe: 0.5
+lambda_safe_rank: 0.1
+tau_plan: 0.2
+tau_rank: 0.2
+tau_safe: 0.2
+
+log_interval: 500
+eval_interval: 2500
+save_interval: 10000
+gradient_interval: 5000
+gradient_batch_size: 2
+progress_bar: true
+
+wandb_project: AERO-DualFlow
+wandb_mode: online
+wandb_log_interval: 10
+max_updates: 0

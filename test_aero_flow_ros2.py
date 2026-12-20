@@ -27,6 +27,12 @@ def parser():
     result.add_argument("--num-samples", type=int, default=8, help="每个 primitive 候选数，默认共 120 条")
     result.add_argument("--seed", type=int, default=0)
     result.add_argument("--noise-mode", choices=("fresh", "fixed"), default="fresh")
+    result.add_argument("--deterministic-sde", action="store_true",
+                        help="关闭 SDE 的 3 维动作噪声，并跨帧复用由 seed 生成的终点噪声")
+    result.add_argument("--safety-cost-weight", type=float, default=0.0,
+                        help="可选：选优时叠加的 c_safe 保守权重 alpha（score = c + alpha*c_safe）")
+    result.add_argument("--vertical-penalty-weight", type=float, default=0.0,
+                        help="可选：选优时对终点世界系高度偏离 |z_T - goal_z| 的惩罚权重 beta_z")
     result.add_argument("--check-model", action="store_true", help="只检查权重和一次推理，不创建 ROS 节点")
     result.add_argument("--dry-run", action="store_true", help="订阅传感器并可视化，不创建控制发布器")
     result.add_argument("--wait-for-goal", action="store_true", help="等待 RViz Goal 后才开始规划")
@@ -65,6 +71,10 @@ def main(argv=None):
     for name in ("arrival_radius", "sensor_timeout", "ctrl_dt"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser().error(f"{name} 必须为有限正数")
+    for name in ("safety_cost_weight", "vertical_penalty_weight"):
+        val = getattr(args, name)
+        if not math.isfinite(val) or val < 0:
+            parser().error(f"{name} 必须为有限非负数")
     if not all(math.isfinite(value) for value in (*args.initial_goal, args.goal_height, args.pitch_angle_deg)):
         parser().error("目标和安装角必须有限")
     if args.fixed_height is not None:
@@ -83,10 +93,14 @@ def main(argv=None):
     from policy.aero_flow_ros_adapter import StudentPlanner
     print(f"加载 Student：{checkpoint}", flush=True)
     planner = StudentPlanner.load(checkpoint, args.device, num_samples=args.num_samples,
-                                  seed=args.seed, noise_mode=args.noise_mode)
+                                  seed=args.seed, noise_mode=args.noise_mode,
+                                  deterministic_sde=args.deterministic_sde,
+                                  safety_cost_weight=args.safety_cost_weight,
+                                  vertical_penalty_weight=args.vertical_penalty_weight)
     # 先做一次独立预热再创建 ROS 节点；预热结果不计入正式 trial 的推理耗时。
     check = planner.warm_up()
     print(json.dumps({"device": str(planner.device), "candidates": 15 * args.num_samples,
+                      "deterministic_sde": bool(args.deterministic_sde),
                       "trajectory_seconds": planner.duration, "selected_cost": check["selected_cost"],
                       "selected_terminal_shape": list(check["selected_terminal"].shape),
                       "teacher_used_online": False}, ensure_ascii=False), flush=True)

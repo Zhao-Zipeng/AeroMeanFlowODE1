@@ -177,7 +177,26 @@ class BenchmarkTests(unittest.TestCase):
         self.assertTrue(args.plan_from_reference)
         self.assertEqual(args.visualize, 1)
         self.assertFalse(args.dry_run or args.wait_for_goal or args.check_model)
+        self.assertFalse(args.deterministic_sde)
+        self.assertNotIn("--deterministic-sde", command)
         self.assertNotIn("--flow-checkpoint", command)
+
+    def test_deterministic_sde_yaml_and_cli_reach_the_ros_parser(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            checkpoint = Path(temporary) / "student.pt"
+            checkpoint.touch()
+            for yaml_value, flags in ((True, []), (False, ["--deterministic-sde"])):
+                with self.subTest(yaml_value=yaml_value):
+                    cfg = copy.deepcopy(self.cfg)
+                    cfg["planner"]["deterministic_sde"] = yaml_value
+                    with mock.patch.object(benchmark, "load_config", return_value=cfg), \
+                            mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                        benchmark.main(["--checkpoint", str(checkpoint), "--scene", "forest",
+                                        "--trials-per-scene", "1", "--dry-run", *flags],
+                                       default_config=CONFIG, student_only=True)
+                    self.assertIn("--deterministic-sde", output.getvalue())
+                    command = benchmark.build_planner_command(cfg, self.spec, checkpoint, Path("stats.json"))
+                    self.assertTrue(student_parser().parse_args(command[3:]).deterministic_sde)
 
     def test_legacy_command_preserved(self):
         for config, mode in ((benchmark.DEFAULT_CONFIG, "baseline"), (CONFIG.with_name("aero_flow_controller_eval.yaml"), "flow")):
@@ -196,6 +215,7 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_invalid_student_settings_rejected(self):
         cases = [("planner", "num_samples", 0), ("planner", "noise_mode", "bad"),
+                 ("planner", "deterministic_sde", "false"),
                  ("planner", "flow_checkpoint", "old.pt"), ("flight", "arrival_radius_m", float("nan")),
                  ("flight", "startup_timeout_sec", 0), ("runtime", "record_rosbag", False), ("runtime", "rosbag_topics", []),
                  ("runtime", "reject_existing_nodes", False), ("metrics", "terminate_on_safety_hold", True)]
@@ -236,7 +256,12 @@ class BenchmarkTests(unittest.TestCase):
             prepare_student_output(self.cfg, checkpoint, output, True)
             cfg = copy.deepcopy(self.cfg)
             cfg["experiment"]["trials_per_scene"] = 30
+            cfg["planner"]["deterministic_sde"] = False
             prepare_student_output(cfg, checkpoint, output, True)
+            cfg["planner"]["deterministic_sde"] = True
+            with self.assertRaisesRegex(ValueError, "参数不同"):
+                prepare_student_output(cfg, checkpoint, output, True)
+            cfg["planner"]["deterministic_sde"] = False
             cfg["planner"]["num_samples"] = 4
             with self.assertRaisesRegex(ValueError, "参数不同"):
                 prepare_student_output(cfg, checkpoint, output, True)

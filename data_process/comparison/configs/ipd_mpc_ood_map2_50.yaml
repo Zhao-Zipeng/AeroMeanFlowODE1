@@ -1,0 +1,41 @@
+# IPD-MPC 3-scene OOD benchmark config (map2, 50 trials each, 180s timeout)
+reference_config: /home/zp/AERO/AERO_FLOW/AeroMeanFlowTIO/data_process/comparison/configs/student_forest_density.yaml
+aero_root: /home/zp/AERO/AERO_FLOW/AeroMeanFlowTIO
+output_dir: aero_bridge/outputs/ood_3scenes_50_map2
+dataset_root: /home/zp/AERO/AERO_FLOW/AeroMeanFlowODE1/data_process/comparison/maps
+
+flight:
+  timeout_sec: 180.0
+
+scenes:
+  - {name: forest, map_index: 2}
+  - {name: dense_clutter, map_index: 2}
+  - {name: inclines, map_index: 2}
+
+planner:
+  mode: ipd_mpc_static
+  horizon: 30
+  dt_sec: 0.1
+  plan_period_sec: 0.1
+  ctrl_dt_sec: 0.02
+  reference_speed_mps: 1.5
+  max_velocity_mps: 2.25
+  max_acceleration_mps2: 1.5
+  z_min_m: 0.6
+  z_max_m: 2.9
+  static_safety_dist_m: 0.8
+  static_slack_ratio: 0.01
+  solver_time_limit_sec: 0.04
+  cloud_resolution_m: 0.2
+  local_forward_m: 6.0
+  local_side_m: 4.0
+  local_back_m: 2.0
+  ground_height_m: 0.5
+  ceiling_height_m: 3.0
+  map_radius_m: 12.0
+  depth_stride: 2
+  max_cluster_points: 6000
+  sensor_timeout_sec: 0.5
+  max_pose_skew_sec: 0.1
+  max_plan_age_sec: 0.3
+  yaw_rate_limit_radps: 0.5

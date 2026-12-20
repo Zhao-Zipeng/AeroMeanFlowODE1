@@ -1,0 +1,97 @@
+# AeroDualFlow_3（6 m/s 完整多帧正式配置）：
+# - 序列数据集：YOPO_Sequence_Dataset (pemtrs_history_k10_6mps_v1，6,400 条无碰撞 6 m/s 闭环轨迹)
+# - 表征层升级 A：3 通道 Log-Metric 深度编码 + 训练期 Edge-Aware 轮廓辅助重建头（部署零开销）
+# - 表征层升级 B：4 帧 Pose-Aware 时空记忆（10 Hz 训练帧对齐 30 Hz 在线关键帧缓存，零初始化残差门控）
+# - 4 项根因修复全合入：
+#   1) vertical_goal_weight=0.15：常驻世界系高度偏离 Smooth-L1 惩罚，彻底堵死爬天逃逸漏洞
+#   2) lambda_oor=0.5 (oor_margin=0.95)：消除 clamp(-1,1) 边界 ESDF 死梯度
+#   3) trajectory_weight=1.5 / lambda_sde_follow=2.5：提高可微 ESDF 避障梯度话语权，拉升原生 OI 净空
+#   4) 从原 AERO 底座直接从零训练 150 epochs（不从 AeroDualFlow_2 热启，避免继承旧爬天/OOR 习惯与单帧捷径）
+#
+# 快速核对配置：python train_aero_flow.py --config config/aero_dual_flow_seq_6mps.yaml --check-config
+
+method: sde_meanflow
+initialization: aero_only
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth
+sequence_dataset_dir: /home/zp/AERO/AERO_FLOW/YOPO_Sequence_Dataset
+cache_dir: flow_targets_seq_6mps_v1
+diagnostic_dir: flow_targets_seq_6mps_v1/diagnostics
+save_dir: saved
+
+device: cuda:0
+seed: 42
+epochs: 150
+batch_size: 64
+num_workers: 8
+backbone_mode: full
+backbone_lr: 0.00001
+student_hidden_dim: 256
+student_lr: 0.0002
+k_train: 8
+k_eval: 8
+
+# 表征层升级 A + B（3 通道对数度量深度 + 训练期 Edge-Aware 辅助头 + 4 帧位姿感知时空记忆）
+depth_input_mode: log_metric
+lambda_edge_aux: 0.2
+edge_aux_sobel_weight: 1.0
+temporal_frames: 4
+temporal_num_heads: 4
+temporal_history_dropout: 0.2
+
+# 远端条件单步 MeanFlow-JVP（保留远端残差多模态）
+meanflow_time_embed_dim: 64
+meanflow_time_steps: 50
+meanflow_adaptive_power: 0.2
+meanflow_epsilon: 0.0001
+
+# 近端 0.10s 收缩式局部动作 SDE 管 + 离线柔顺收缩锚点正则（ODE Eq. 7 × SDE Prop. 4.1）
+sde_hidden_dim: 128
+sde_lookahead_dt: 0.10
+sde_rho: 1.0
+sde_sigma_init: 1.0
+sde_gain_min: 0.1
+sde_gain_max: 3.0
+sde_beta: 0.2
+sde_diffusion_mode: learned  # zero / fixed / learned
+sde_terminal_mode: jvp       # jvp / zero_jvp
+sde_cost_quantile: 0.5
+sde_cost_drift_weight: 0.5
+sde_cost_diff_weight: 0.5
+sde_anchor_noise_std: 0.3
+sde_anchor_noise_prob: 0.5
+sde_anchor_decay: 0.3
+
+# 联合损失外层权重（合入爬天封堵 + 边界梯度修复 + 强化可微 ESDF 安全梯度）
+lambda_mf: 0.5
+lambda_distill: 0.0
+trajectory_weight: 1.5
+trajectory_weighting: harmonic
+score_weight: 1.0
+lambda_sde_drift: 1.0
+lambda_sde_diff: 0.2
+lambda_sde_follow: 2.5
+lambda_disp: 0.1             # Diffuse-and-Disperse (Wang & He, 2025) 隐层分散正则（零推理开销）
+disp_tau: 0.5
+vertical_goal_weight: 0.15   # 堵死远端 GuidanceLoss (perp_weight=0) 爬天逃逸漏洞
+lambda_oor: 0.5              # 软越界二次惩罚，消除 95% raw OOR 导致的 clamp(-1,1) 死梯度
+oor_margin: 0.95
+
+# 评分系统内部权重
+lambda_rank: 0.1
+lambda_safe: 0.5
+lambda_safe_rank: 0.1
+tau_plan: 0.2
+tau_rank: 0.2
+tau_safe: 0.2
+
+log_interval: 500
+eval_interval: 2500
+save_interval: 10000
+gradient_interval: 5000
+gradient_batch_size: 2
+progress_bar: true
+
+wandb_project: AERO-DualFlow
+wandb_mode: online
+wandb_log_interval: 10
+max_updates: 0

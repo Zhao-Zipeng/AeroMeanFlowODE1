@@ -1,0 +1,105 @@
+# AeroDualFlow_5（Multi-Frame 2.0 从零独立训练版）：
+# - 数据：pemtrs_history_k10_6mps_v1 + flow_targets_seq_6mps_v1，过滤 |v| < 2.5 m/s 低速刹车帧（保留 ~20.2 万高速窗）
+# - 表征升级 A：3 通道 Log-Metric 深度 + 训练期 Edge-Aware 轮廓辅助头 + Dispersive Loss（部署零开销）
+# - 表征升级 B (Multi-Frame 2.0)：
+#   1) temporal_attention_mode=spatiotemporal：可学习 2D 空间位置编码 + 全时空 15->60 Cross-Attention（支持跨方位追踪移出/移入视野的障碍）
+#   2) 连续物理时间编码 dt_sec / 0.30（消除在线 30 Hz->10 Hz 关键帧切换跳变）
+#   3) temporal_history_dropout=0.3（更强防因果混淆 + 抗 4 帧背图过拟合）
+# - 闭环稳定性全套修复：
+#   1) vertical_goal_weight=0.15 + lambda_oor=0.5 + trajectory_weight=1.5 + lambda_sde_follow=2.5
+#   2) Cosine LR 退火 (warmup=1000, min_ratio=0.05) + EMA (decay=0.999) + 80 epoch 预算（与 AeroDualFlow_4 严格对齐，杜绝 150 轮 4.3x 过拟合）
+#   3) 从原 AERO 底座直接从零训练（aero_only），与 AeroDualFlow_4 构成严格同起点单帧 vs 多帧对照
+#
+# 快速核对配置：python train_aero_flow.py --config config/aero_dual_flow_v5_seq2.yaml --check-config
+
+method: sde_meanflow
+initialization: aero_only
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth
+sequence_dataset_dir: /home/zp/AERO/AERO_FLOW/YOPO_Sequence_Dataset
+cache_dir: flow_targets_seq_6mps_v1
+diagnostic_dir: flow_targets_seq_6mps_v1/diagnostics
+save_dir: saved
+
+device: cuda:0
+seed: 42
+epochs: 80
+batch_size: 64
+num_workers: 6
+backbone_mode: full
+backbone_lr: 0.00001
+student_hidden_dim: 256
+student_lr: 0.0002
+lr_schedule: cosine
+lr_min_ratio: 0.05
+lr_warmup_steps: 1000
+ema_decay: 0.999
+k_train: 8
+k_eval: 8
+
+# 表征层升级 A + B (Multi-Frame 2.0)
+depth_input_mode: log_metric
+lambda_edge_aux: 0.2
+edge_aux_sobel_weight: 1.0
+temporal_frames: 4
+temporal_num_heads: 4
+temporal_attention_mode: spatiotemporal
+temporal_history_dropout: 0.3
+sequence_min_speed_mps: 2.5
+
+# 远端条件单步 MeanFlow-JVP
+meanflow_time_embed_dim: 64
+meanflow_time_steps: 50
+meanflow_adaptive_power: 0.2
+meanflow_epsilon: 0.0001
+
+# 近端 0.10s 收缩式局部动作 SDE 管 + 离线柔顺收缩锚点正则
+sde_hidden_dim: 128
+sde_lookahead_dt: 0.10
+sde_rho: 1.0
+sde_sigma_init: 1.0
+sde_gain_min: 0.1
+sde_gain_max: 3.0
+sde_beta: 0.2
+sde_diffusion_mode: learned  # zero / fixed / learned
+sde_terminal_mode: jvp       # jvp / zero_jvp
+sde_cost_quantile: 0.5
+sde_cost_drift_weight: 0.5
+sde_cost_diff_weight: 0.5
+sde_anchor_noise_std: 0.3
+sde_anchor_noise_prob: 0.5
+sde_anchor_decay: 0.3
+
+# 联合损失外层权重
+lambda_mf: 0.5
+lambda_distill: 0.0
+trajectory_weight: 1.5
+trajectory_weighting: harmonic
+score_weight: 1.0
+lambda_sde_drift: 1.0
+lambda_sde_diff: 0.2
+lambda_sde_follow: 2.5
+lambda_disp: 0.1
+disp_tau: 0.5
+vertical_goal_weight: 0.15
+lambda_oor: 0.5
+oor_margin: 0.95
+
+# 评分系统内部权重
+lambda_rank: 0.1
+lambda_safe: 0.5
+lambda_safe_rank: 0.1
+tau_plan: 0.2
+tau_rank: 0.2
+tau_safe: 0.2
+
+log_interval: 500
+eval_interval: 2500
+save_interval: 10000
+gradient_interval: 5000
+gradient_batch_size: 2
+progress_bar: true
+
+wandb_project: AERO-DualFlow
+wandb_mode: online
+wandb_log_interval: 10
+max_updates: 0

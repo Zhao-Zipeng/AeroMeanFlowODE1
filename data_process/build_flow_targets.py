@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 
 import numpy as np
 import torch
+from torch.nn import functional as F
 from ruamel.yaml import YAML
 
 from config.config import cfg
@@ -27,12 +28,13 @@ from policy.yopo_dataset import YOPODataset
 class AeroCandidateEvaluator:
     """Adapt candidate axes to the existing 15-trajectory batching convention."""
 
-    def __init__(self, objective, chunk_size):
+    def __init__(self, objective, chunk_size, vertical_goal_weight=0.0):
         self.objective = objective
         self.transform = StateTransform()
         if chunk_size < 1:
             raise ValueError('evaluation_chunk_size must be positive')
         self.chunk_size = chunk_size
+        self.vertical_goal_weight = float(vertical_goal_weight)
 
     @torch.no_grad()
     def __call__(self, params, sample):
@@ -52,8 +54,12 @@ class AeroCandidateEvaluator:
             p, v, a = state_body2world(pos, rot, flat[:, :3], flat[:, 3:6], flat[:, 6:9])
             terminal = torch.stack((p, v, a), dim=1)
             initial = start.expand(k * 15, -1, -1)
-            smooth, safe, goal_cost = self.objective(initial, terminal, goal.expand(k * 15, -1),
+            goal_exp = goal.expand(k * 15, -1)
+            smooth, safe, goal_cost = self.objective(initial, terminal, goal_exp,
                                                      map_id.expand(k, -1))
+            if self.vertical_goal_weight > 0.0:
+                goal_cost = goal_cost + self.vertical_goal_weight * F.smooth_l1_loss(
+                    p[:, 2], goal_exp[:, 2], beta=0.5, reduction='none')
             components = torch.stack([x.expand(k * 15) for x in (safe, smooth, goal_cost)], dim=-1)
             coefficients = safety.get_coefficient_from_derivative(
                 terminal.transpose(1, 2), initial.transpose(1, 2), self.objective._L)

@@ -14,6 +14,7 @@ global_step 为完成的 batch/iteration 数；MeanFlow 每步一次更新，旧
 """
 
 from collections import defaultdict
+from contextlib import contextmanager
 import copy
 import math
 from pathlib import Path
@@ -21,6 +22,7 @@ import time
 
 import torch
 
+from config.config import cfg
 from eval.aero_flow_metrics import evaluate_collected, summary
 from loss.aero_flow_loss import (canonical_true_planning_cost, flow_matching_loss,
                                  fm_dimension_losses, forward_student_loss, gradient_pair_metrics)
@@ -29,10 +31,14 @@ from policy.aero_flow_checkpoint import (atomic_json, cache_inventory, copy_chec
                                          save_checkpoint, save_inference_checkpoint, state_sha256)
 from policy.aero_flow_dataset import AeroFlowData
 from policy.aero_flow_logging import AeroFlowWandbLogger
-from policy.aero_flow_network import AeroFlowNetwork
+from policy.aero_flow_network import (AeroFlowNetwork, extract_representation_kwargs,
+                                      extract_sde_kwargs)
 from policy.aero_flow_progress import AeroFlowProgress
+from policy.aero_flow_sequence_dataset import AeroFlowSequenceData
 from policy.flow_trainer import batch_to_device
+from policy.models.depth_representation import depth_to_log_metric
 from loss.meanflow_loss import forward_meanflow_loss
+from loss.sde_meanflow_loss import forward_sde_meanflow_loss
 
 
 def require_training_cuda(device):
@@ -44,19 +50,40 @@ def require_training_cuda(device):
     return device
 
 
+def _checked_gradient_norms(modules):
+    gradients, sizes = [], []
+    for module in modules:
+        group = [p.grad for p in module.parameters() if p.grad is not None]
+        if not group:
+            raise FloatingPointError("Missing or non-finite trainable gradients")
+        gradients.extend(group)
+        sizes.append(len(group))
+    # 从参数归约时就使用 float64，以免有限的 float32 大梯度在求平方时溢出。
+    norms = torch.stack(torch._foreach_norm(gradients, 2.0, dtype=torch.float64))
+    group_norms = torch.stack([part.norm() for part in norms.split(sizes)]).tolist()
+    # 一次设备读取，同时保留训练日志中的 head 和 backbone 各自的范数。
+    if not math.isfinite(math.hypot(*group_norms)):
+        raise FloatingPointError("Missing or non-finite trainable gradients")
+    return group_norms
+
+
 class AeroFlowTrainer:
     """生成训练协调器；MeanFlow 单优化器，旧蒸馏路径双优化器。"""
     def __init__(self, configuration, policy=None, objective=None):
         self.configuration = configuration.validate()
-        # 后续所有分支只依据这个标志；共享类名不代表必须使用旧 Teacher/Student。
-        self.is_meanflow = configuration.method == "meanflow"
+        # 后续所有分支只依据这两个标志；sde_meanflow 复用单优化器、无 Teacher 的 MeanFlow 生命周期。
+        self.is_sde_meanflow = configuration.method == "sde_meanflow"
+        self.is_meanflow = configuration.method in ("meanflow", "sde_meanflow")
         self.device = torch.device(configuration.device)
         # 注入 policy/objective 仅用于独立 CPU 合约测试，正式入口必须经过 CUDA 检查。
         if policy is None or objective is None:
             require_training_cuda(self.device)
+        sde_kwargs = extract_sde_kwargs(configuration) if self.is_sde_meanflow else None
+        rep_kwargs = extract_representation_kwargs(configuration)
         self.policy = policy if policy is not None else AeroFlowNetwork.from_aero_checkpoint(
             configuration.path("aero_checkpoint"), self.device, configuration.student_hidden_dim,
-            configuration.method, configuration.meanflow_time_embed_dim)
+            configuration.method, configuration.meanflow_time_embed_dim, sde_kwargs=sde_kwargs,
+            **rep_kwargs)
         if self.policy.method != configuration.method:
             raise ValueError("Policy/configuration method mismatch")
         self.policy.configure_backbone(configuration.backbone_mode)
@@ -81,11 +108,44 @@ class AeroFlowTrainer:
         # 旧 distill 另建 optimizer_flow，两个 Adam 参数无重叠。
         self.optimizer_flow = (None if self.is_meanflow else
                                torch.optim.Adam(self.policy.flow_head.parameters(), lr=configuration.flow_lr))
-        student_groups = [{"params": list(self.policy.student_head.parameters()), "lr": configuration.student_lr}]
+        if configuration.temporal_only:
+            for module in (
+                self.policy.aero,
+                self.policy.student_head,
+                getattr(self.policy, "multiscale_fusion", None),
+                getattr(self.policy, "spatial_context", None),
+                getattr(self.policy, "edge_aux_decoder", None),
+            ):
+                if module is not None:
+                    module.requires_grad_(False).eval()
+            if getattr(self.policy, "temporal_memory", None) is None:
+                raise ValueError("temporal_only=true requires policy.temporal_memory")
+            student_params = list(self.policy.temporal_memory.parameters())
+        else:
+            student_params = list(self.policy.student_head.parameters())
+            if getattr(self.policy, "multiscale_fusion", None) is not None:
+                student_params.extend(self.policy.multiscale_fusion.parameters())
+            if getattr(self.policy, "spatial_context", None) is not None:
+                student_params.extend(self.policy.spatial_context.parameters())
+            if getattr(self.policy, "temporal_memory", None) is not None:
+                student_params.extend(self.policy.temporal_memory.parameters())
+            if getattr(self.policy, "edge_aux_decoder", None) is not None:
+                student_params.extend(self.policy.edge_aux_decoder.parameters())
+        student_groups = [{"params": student_params, "lr": configuration.student_lr}]
         backbone_parameters = [p for p in self.policy.aero.parameters() if p.requires_grad]
         if backbone_parameters:
             student_groups.append({"params": backbone_parameters, "lr": configuration.backbone_lr})
-        self.optimizer_student = torch.optim.Adam(student_groups, lr=configuration.student_lr)
+        if configuration.weight_decay > 0.0:
+            self.optimizer_student = torch.optim.AdamW(
+                student_groups, lr=configuration.student_lr, weight_decay=configuration.weight_decay)
+        else:
+            self.optimizer_student = torch.optim.Adam(student_groups, lr=configuration.student_lr)
+        self.base_student_lrs = [group["lr"] for group in self.optimizer_student.param_groups]
+        self.total_lr_steps = 0
+        self.ema_params = (
+            {name: p.detach().clone() for name, p in self.policy.named_parameters() if p.requires_grad}
+            if configuration.ema_decay > 0.0 else None
+        )
         # 用 Python 对象 id 比较参数是否重叠，比比较参数名称更直接。
         flow_ids = ({id(p) for group in self.optimizer_flow.param_groups for p in group["params"]}
                     if self.optimizer_flow is not None else set())
@@ -99,6 +159,9 @@ class AeroFlowTrainer:
         # student_generator 抽 t=1 的 K 条候选噪声。改变 K 不会改变分布目标抽样序列。
         self.fm_generator = torch.Generator(device=self.device).manual_seed(configuration.seed + 1)
         self.student_generator = torch.Generator(device=self.device).manual_seed(configuration.seed + 2)
+        self.sde_generator = (torch.Generator(device=self.device).manual_seed(configuration.seed + 3)
+                              if self.is_sde_meanflow else None)
+        self.obs_generator = torch.Generator(device=self.device).manual_seed(configuration.seed + 4)
         # SHA 同时覆盖 AERO 参数和 buffers；结束时检查冻结模块是否被意外修改。
         self.frozen_sha256 = state_sha256(self.policy.frozen_aero_state())
         self.identity = {}
@@ -116,16 +179,161 @@ class AeroFlowTrainer:
         self.data = None
         self.wandb_logger = None
         self.progress_display = None
+        if getattr(configuration, "use_group_dro", False):
+            n_g = int(configuration.dro_num_groups)
+            self.dro_group_weights = torch.full((n_g,), 1.0 / n_g, device=self.device, dtype=torch.float32)
+        else:
+            self.dro_group_weights = None
 
-    def condition(self, batch):
-        """batch.state 保持物理量；由原 AERO 内部进行输入归一化，且不修改原 batch。"""
-        return self.policy.extract_condition(batch["depth"], batch["state"])
+    def _perturb_observation(self, batch):
+        """仅在训练期施加物理一致的观测扰动；真实代价/监督标签始终使用干净 batch。"""
+        depth = batch["depth"]
+        state = batch["state"]
+        if not self.policy.training:
+            return depth, state
+        d_std = float(getattr(self.configuration, "depth_noise_std", 0.0))
+        d_drop = float(getattr(self.configuration, "depth_dropout_prob", 0.0))
+        v_std = float(getattr(self.configuration, "state_vel_noise_std", 0.0))
+        if d_std > 0.0 or d_drop > 0.0:
+            depth = depth.clone()
+            if d_std > 0.0:
+                noise = torch.randn(depth.shape, device=depth.device, dtype=depth.dtype,
+                                    generator=self.obs_generator) * d_std
+                depth = (depth + noise).clamp(0.0, 1.0)
+            if d_drop > 0.0:
+                keep = (torch.rand(depth.shape, device=depth.device, dtype=depth.dtype,
+                                   generator=self.obs_generator) >= d_drop)
+                depth = depth.masked_fill(~keep, 0.0)
+        if v_std > 0.0:
+            state = state.clone()
+            v_noise = torch.randn((state.shape[0], 3), device=state.device, dtype=state.dtype,
+                                  generator=self.obs_generator) * v_std
+            state[:, :3] = state[:, :3] + v_noise
+        return depth, state
 
-    def forward_and_compute_loss(self, batch, condition=None, noise=None, loss_generator=None):
-        """按 method 路由损失；MeanFlow 返回三项联合目标，最后的 Teacher 位置为 None。"""
+    def condition(self, batch, return_depth_feature=False, obs_depth=None, obs_state=None):
+        """batch.state 保持物理量；支持单帧与多帧位姿记忆（训练期按配置施加 history dropout）。"""
+        rel_pose = batch.get("rel_pose")
+        valid_mask = batch.get("temporal_valid_mask")
+        if (valid_mask is not None and self.policy.training
+                and self.configuration.temporal_history_dropout > 0.0
+                and valid_mask.shape[1] > 1):
+            drop = (
+                torch.rand((valid_mask.shape[0],), device=valid_mask.device, generator=self.student_generator)
+                < self.configuration.temporal_history_dropout
+            )
+            valid_mask = valid_mask.clone()
+            valid_mask[:, 1:] = valid_mask[:, 1:] & (~drop[:, None])
+        depth_in = batch["depth"] if obs_depth is None else obs_depth
+        state_in = batch["state"] if obs_state is None else obs_state
+        return self.policy.extract_condition(
+            depth_in, state_in,
+            rel_pose=rel_pose, temporal_valid_mask=valid_mask,
+            return_depth_feature=return_depth_feature,
+        )
+
+    @torch.no_grad()
+    def _sample_online_random_state(self, batch):
+        """与 YOPODataset._get_random_state / _get_random_goal 同分布的 GPU 向量化在线状态采样。
+
+        每步对当前深度图重新采样 (vel_b, acc_b, goal_b)，将有效动力学训练组合从静态缓存的 36 万扩展到数千万，
+        同时按 online_state_prob 保留少量缓存原状态以锚定离线流形。
+        """
+        state = batch["state"]
+        rot_wb = batch["rotation"]
+        bsz = state.shape[0]
+        device, dtype = state.device, state.dtype
+        gen = self.student_generator
+
+        vel_max = float(cfg["vel_max_train"])
+        acc_max = float(cfg["acc_max_train"])
+        vx_mu = math.log(1.0 - float(cfg["vx_mean_unit"]))
+        vx_sig = math.log(float(cfg["vx_std_unit"]))
+        v_mean = torch.tensor([cfg["vx_mean_unit"], cfg["vy_mean_unit"], cfg["vz_mean_unit"]], device=device, dtype=dtype)
+        v_std = torch.tensor([cfg["vx_std_unit"], cfg["vy_std_unit"], cfg["vz_std_unit"]], device=device, dtype=dtype)
+        a_mean = torch.tensor([cfg["ax_mean_unit"], cfg["ay_mean_unit"], cfg["az_mean_unit"]], device=device, dtype=dtype)
+        a_std = torch.tensor([cfg["ax_std_unit"], cfg["ay_std_unit"], cfg["az_std_unit"]], device=device, dtype=dtype)
+
+        # 1. 采样 vel_b（x 轴右偏对数正态，yz 轴正态，||vel|| < 1.2 * vel_max）
+        vel = torch.zeros((bsz, 3), device=device, dtype=dtype)
+        need_v = torch.ones((bsz,), device=device, dtype=torch.bool)
+        for _ in range(16):
+            if not need_v.any():
+                break
+            n = int(need_v.sum().item())
+            cand = vel_max * (v_mean + v_std * torch.randn((n, 3), device=device, dtype=dtype, generator=gen))
+            z_ln = torch.randn((n,), device=device, dtype=dtype, generator=gen)
+            vx = -vel_max * torch.exp(vx_mu + vx_sig * z_ln) + 1.2 * vel_max
+            cand[:, 0] = vx
+            ok = (vx >= 0.0) & (cand.norm(dim=-1) < 1.2 * vel_max)
+            idx = torch.where(need_v)[0]
+            if ok.any():
+                vel[idx[ok]] = cand[ok]
+                need_v[idx[ok]] = False
+        if need_v.any():
+            vel[need_v] = state[need_v, :3]
+
+        # 2. 采样 acc_b（三轴正态，||acc|| < 1.2 * acc_max）
+        acc = torch.zeros((bsz, 3), device=device, dtype=dtype)
+        need_a = torch.ones((bsz,), device=device, dtype=torch.bool)
+        for _ in range(16):
+            if not need_a.any():
+                break
+            n = int(need_a.sum().item())
+            cand = acc_max * (a_mean + a_std * torch.randn((n, 3), device=device, dtype=dtype, generator=gen))
+            ok = cand.norm(dim=-1) < 1.2 * acc_max
+            idx = torch.where(need_a)[0]
+            if ok.any():
+                acc[idx[ok]] = cand[ok]
+                need_a[idx[ok]] = False
+        if need_a.any():
+            acc[need_a] = state[need_a, 3:6]
+
+        # 3. 采样 goal_w 并经去 yaw 的 R_wB^T 旋到机体系 goal_b（与 YOPODataset 完全等价）
+        pitch_rad = (math.pi / 180.0) * float(cfg["goal_pitch_std"]) * torch.randn((bsz,), device=device, dtype=dtype, generator=gen)
+        yaw_rad = (math.pi / 180.0) * float(cfg["goal_yaw_std"]) * torch.randn((bsz,), device=device, dtype=dtype, generator=gen)
+        cp = torch.cos(pitch_rad)
+        goal_w_dir = torch.stack((torch.cos(yaw_rad) * cp, torch.sin(yaw_rad) * cp, torch.sin(pitch_rad)), dim=-1)
+        u_near = torch.rand((bsz,), device=device, dtype=dtype, generator=gen)
+        scale = torch.where(u_near < 0.1, u_near * 10.0, torch.ones_like(u_near))
+        goal_w = float(cfg["goal_length"]) * scale.unsqueeze(-1) * goal_w_dir
+
+        # R_WB = R_z(yaw) @ R_wB => R_wB^T = R_WB^T @ R_z(yaw)
+        body_yaw = torch.atan2(rot_wb[:, 1, 0], rot_wb[:, 0, 0])
+        cy, sy = torch.cos(body_yaw), torch.sin(body_yaw)
+        rz = torch.zeros_like(rot_wb)
+        rz[:, 0, 0] = cy
+        rz[:, 0, 1] = -sy
+        rz[:, 1, 0] = sy
+        rz[:, 1, 1] = cy
+        rz[:, 2, 2] = 1.0
+        r_wb_t_rz = torch.bmm(rot_wb.transpose(1, 2), rz)
+        goal_b = torch.bmm(r_wb_t_rz, goal_w.unsqueeze(-1)).squeeze(-1)
+
+        rand_state = torch.cat((vel, acc, goal_b), dim=-1)
+        prob = float(self.configuration.online_state_prob)
+        if prob >= 1.0:
+            return rand_state
+        if prob <= 0.0:
+            return state
+        use_rand = torch.rand((bsz,), device=device, dtype=dtype, generator=gen) < prob
+        return torch.where(use_rand.unsqueeze(-1), rand_state, state)
+
+    def forward_and_compute_loss(self, batch, condition=None, noise=None, loss_generator=None,
+                                 sde_generator=None, depth_feature=None, obs_state=None,
+                                 offline_condition=None, online_batch=None):
+        """按 method 路由损失；MeanFlow/SDE-MeanFlow 返回联合目标，最后的 Teacher 位置为 None。"""
         # 一个 batch 只提取一次 h；随机 t 的分布监督和 t=1 的轨迹监督复用同一张特征图。
         # 主干解冻时保留图，两个分支的梯度最后汇合后只更新一次。
-        condition = self.condition(batch) if condition is None else condition
+        use_edge_aux = (
+            getattr(self.policy, "edge_aux_decoder", None) is not None
+            and self.configuration.lambda_edge_aux > 0.0
+        )
+        if condition is None:
+            if use_edge_aux:
+                condition, depth_feature = self.condition(batch, return_depth_feature=True, obs_state=obs_state)
+            else:
+                condition = self.condition(batch, obs_state=obs_state)
         if noise is None:
             # B=batch 观测数；15=特征网格位置数；K=k_train；9=单条噪声向量维数。
             # 例如 B=64、K=4，总共 64×15×4 条候选，每条有九维噪声。
@@ -133,20 +341,62 @@ class AeroFlowTrainer:
                                 device=self.device, dtype=condition.dtype,
                                 generator=self.student_generator)
         # 验证/诊断显式传入 loss_generator，避免消耗正式训练的目标/时间采样 RNG。
-        if self.is_meanflow:
-            return forward_meanflow_loss(self.policy, self.yopo_loss, batch, condition, noise,
-                                        self.configuration, loss_generator if loss_generator is not None else self.fm_generator)
-        return forward_student_loss(self.policy, self.yopo_loss, batch, condition,
-                                    noise, self.configuration)
+        if self.is_sde_meanflow:
+            obs_weights = None
+            env_ids = None
+            if self.dro_group_weights is not None and self.policy.training and "map_id" in batch:
+                n_g = self.dro_group_weights.numel()
+                env_ids = batch["map_id"][:, 0].long().clamp(0, n_g - 1)
+                obs_weights = (self.dro_group_weights[env_ids] * float(n_g)).detach()
+            loss, terms, details, prediction, costs, teacher = forward_sde_meanflow_loss(
+                self.policy, self.yopo_loss, batch, condition, noise, self.configuration,
+                generator=loss_generator if loss_generator is not None else self.fm_generator,
+                sde_generator=sde_generator if sde_generator is not None else self.sde_generator,
+                obs_state=obs_state, obs_weights=obs_weights,
+                offline_condition=offline_condition, online_batch=online_batch)
+            if self.dro_group_weights is not None and env_ids is not None:
+                obs_loss = details.get("obs_plan_loss")
+                if obs_loss is not None:
+                    with torch.no_grad():
+                        n_g = self.dro_group_weights.numel()
+                        eta = float(self.configuration.dro_step_size)
+                        for g in range(n_g):
+                            mask_g = env_ids == g
+                            if mask_g.any():
+                                g_loss = obs_loss[mask_g].mean().clamp(0.0, 20.0)
+                                self.dro_group_weights[g] = self.dro_group_weights[g] * torch.exp(eta * g_loss)
+                        self.dro_group_weights /= self.dro_group_weights.sum().clamp_min(1e-8)
+                        min_w = float(self.configuration.dro_min_weight)
+                        if min_w > 0.0:
+                            self.dro_group_weights.clamp_(min=min_w)
+                            self.dro_group_weights /= self.dro_group_weights.sum()
+                        for g in range(n_g):
+                            terms[f"dro_weight/env{g}"] = self.dro_group_weights[g].detach()
+        elif self.is_meanflow:
+            loss, terms, details, prediction, costs, teacher = forward_meanflow_loss(
+                self.policy, self.yopo_loss, batch, condition, noise,
+                self.configuration, loss_generator if loss_generator is not None else self.fm_generator)
+        else:
+            loss, terms, details, prediction, costs, teacher = forward_student_loss(
+                self.policy, self.yopo_loss, batch, condition, noise, self.configuration)
+
+        if use_edge_aux and depth_feature is not None:
+            current_depth = batch["depth"][:, 0] if batch["depth"].ndim == 5 else batch["depth"]
+            edge_loss = self.policy.edge_aux_decoder.loss(
+                depth_feature, current_depth, sobel_weight=self.configuration.edge_aux_sobel_weight)
+            loss = loss + self.configuration.lambda_edge_aux * edge_loss
+            terms["edge_aux"] = edge_loss.detach()
+            terms["weighted/edge_aux"] = self.configuration.lambda_edge_aux * edge_loss.detach()
+            if "meanflow_total" in terms:
+                terms["meanflow_total"] = loss
+            elif "student_total" in terms:
+                terms["student_total"] = loss
+        return loss, terms, details, prediction, costs, teacher
 
     @staticmethod
     def check_gradients(module):
         """拒绝缺失/NaN/Inf 梯度，返回裁剪前 L2 范数；此函数不执行梯度裁剪。"""
-        gradients = [p.grad for p in module.parameters() if p.grad is not None]
-        if not gradients or not all(torch.isfinite(g).all() for g in gradients):
-            raise FloatingPointError("Missing or non-finite trainable gradients")
-        # 梯度本身有限不保证 float32 的平方和有限；用 float64 归约避免日志溢出。
-        return torch.stack([g.detach().double().square().sum() for g in gradients]).sum().sqrt().item()
+        return _checked_gradient_norms((module,))[0]
 
     def fm_step(self, batch, condition):
         """A 步：缓存目标加权抽样 + 线性插值 FM，仅更新 flow_head。
@@ -174,7 +424,8 @@ class AeroFlowTrainer:
         self.optimizer_flow.zero_grad(set_to_none=True)
         return loss.item(), norm, dimensions
 
-    def student_step(self, batch, condition):
+    def student_step(self, batch, condition, depth_feature=None, obs_state=None,
+                     offline_condition=None, online_batch=None):
         """生成网络联合更新：MeanFlow 的唯一训练 step；旧路径中则是 Student B 步。
 
         MFI/轨迹更新终端分支和共享层，评分更新评分分支和共享层；主干按配置接收梯度。
@@ -184,40 +435,180 @@ class AeroFlowTrainer:
             self.optimizer_flow.zero_grad(set_to_none=True)
         self.optimizer_student.zero_grad(set_to_none=True)
         # 下划线表示本步骤不使用的返回值；terms 用于日志，不需要再次对它们 backward。
-        loss, terms, _, _, _, _ = self.forward_and_compute_loss(batch, condition)
+        loss, terms, _, _, _, _ = self.forward_and_compute_loss(
+            batch, condition, depth_feature=depth_feature, obs_state=obs_state,
+            offline_condition=offline_condition, online_batch=online_batch)
         loss.backward()
-        norm = self.check_gradients(self.policy.student_head)
         if not self.is_meanflow and any(p.grad is not None for p in self.policy.flow_head.parameters()):
             raise RuntimeError("Student loss leaked into Teacher")
         if any(p.grad is not None for p in self.policy.aero.parameters() if not p.requires_grad):
             raise RuntimeError("Student loss leaked into frozen AERO")
-        backbone_norm = (self.check_gradients(self.policy.aero)
-                         if self.configuration.backbone_mode != "frozen" else None)
+        if self.configuration.temporal_only:
+            if any(p.grad is not None for p in self.policy.student_head.parameters()):
+                raise RuntimeError("Temporal-only loss leaked into frozen student_head")
+            gradient_modules = {"temporal_gradient_norm": self.policy.temporal_memory}
+        else:
+            gradient_modules = {"student_gradient_norm": self.policy.student_head}
+            if getattr(self.policy, "multiscale_fusion", None) is not None:
+                gradient_modules["multiscale_gradient_norm"] = self.policy.multiscale_fusion
+            if getattr(self.policy, "spatial_context", None) is not None:
+                gradient_modules["spatial_context_gradient_norm"] = self.policy.spatial_context
+            if getattr(self.policy, "temporal_memory", None) is not None:
+                gradient_modules["temporal_gradient_norm"] = self.policy.temporal_memory
+            if (getattr(self.policy, "edge_aux_decoder", None) is not None
+                    and self.configuration.lambda_edge_aux > 0.0):
+                gradient_modules["edge_aux_gradient_norm"] = self.policy.edge_aux_decoder
+            if self.configuration.backbone_mode != "frozen":
+                gradient_modules["backbone_gradient_norm"] = self.policy.aero
+        norms = _checked_gradient_norms(gradient_modules.values())
         # 同时更新生成网络各分支和允许微调的主干；不是每个 loss 单独 step。
+        self._apply_lr_schedule(self.progress["student_updates"])
         self.optimizer_student.step()
         self.progress["student_updates"] += 1
         if self.is_meanflow:
             self.progress["meanflow_updates"] += 1
+        self._update_ema()
         record = {key: value.item() for key, value in terms.items()}
-        record["student_gradient_norm"] = norm
-        if backbone_norm is not None:
-            record["backbone_gradient_norm"] = backbone_norm
+        record.update(zip(gradient_modules, norms))
         self.optimizer_student.zero_grad(set_to_none=True)
         return record
+
+    def _apply_lr_schedule(self, step):
+        """按配置应用余弦退火学习率；lr_schedule=constant 时完全保持原行为。"""
+        if self.configuration.lr_schedule != "cosine":
+            return
+        total = max(int(self.total_lr_steps), 1)
+        warmup = int(self.configuration.lr_warmup_steps)
+        min_ratio = float(self.configuration.lr_min_ratio)
+        if warmup > 0 and step < warmup:
+            scale = max(1e-3, float(step + 1) / float(warmup))
+        else:
+            denom = max(total - warmup, 1)
+            progress = min(1.0, max(0.0, float(step - warmup) / float(denom)))
+            scale = min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
+        for group, base_lr in zip(self.optimizer_student.param_groups, self.base_student_lrs):
+            group["lr"] = base_lr * scale
+
+    @torch.no_grad()
+    def _update_ema(self):
+        """用预热有效衰减率更新可训练参数 EMA，不触碰任何冻结参数或 BN buffer。"""
+        if self.ema_params is None:
+            return
+        n = int(self.progress["student_updates"])
+        decay = min(float(self.configuration.ema_decay), (1.0 + n) / (10.0 + n))
+        alpha = 1.0 - decay
+        for name, param in self.policy.named_parameters():
+            ema_tensor = self.ema_params.get(name)
+            if ema_tensor is not None:
+                ema_tensor.lerp_(param.detach(), alpha)
+
+    @torch.no_grad()
+    def _recalibrate_ema_bn(self):
+        """在切入 EMA 权重后，用固定干净训练子集重算可训练 BN 统计量，消除 EMA 与带噪实时 BN 失配。"""
+        if not self.configuration.backbone_train_bn:
+            return
+        data = getattr(self, "data", None)
+        if data is None or "train" not in getattr(data, "fixed_datasets", {}):
+            return
+        bn_modules = [
+            m for m in self.policy.aero.modules()
+            if isinstance(m, (torch.nn.BatchNorm1d, torch.nn.BatchNorm2d, torch.nn.BatchNorm3d))
+            and any(p.requires_grad for p in m.parameters())
+        ]
+        if not bn_modules:
+            return
+        old_momenta = [m.momentum for m in bn_modules]
+        was_training = self.policy.training
+        try:
+            for m in bn_modules:
+                m.reset_running_stats()
+                m.momentum = None
+            self.policy.train()
+            for batch in data.loader(data.fixed_datasets["train"]):
+                batch = batch_to_device(batch, self.device)
+                self.condition(batch)
+        finally:
+            for m, mom in zip(bn_modules, old_momenta):
+                m.momentum = mom
+            self.policy.train(was_training)
+
+    @contextmanager
+    def ema_context(self, recalibrate_bn=False):
+        """在验证或导出推理权重时临时切入 EMA 参数（可选重算 BN 统计量），退出时严格恢复实时训练状态。"""
+        if self.ema_params is None:
+            yield
+            return
+        saved = {}
+        saved_buffers = {}
+        try:
+            with torch.no_grad():
+                for name, param in self.policy.named_parameters():
+                    if name in self.ema_params:
+                        saved[name] = param.detach().clone()
+                        param.copy_(self.ema_params[name])
+                if recalibrate_bn and self.configuration.backbone_train_bn:
+                    for name, buf in self.policy.aero.named_buffers():
+                        if name.endswith(("running_mean", "running_var", "num_batches_tracked")):
+                            saved_buffers[name] = buf.detach().clone()
+            if recalibrate_bn and self.configuration.backbone_train_bn:
+                self._recalibrate_ema_bn()
+            yield
+        finally:
+            with torch.no_grad():
+                for name, param in self.policy.named_parameters():
+                    if name in saved:
+                        param.copy_(saved[name])
+                if saved_buffers:
+                    for name, buf in self.policy.aero.named_buffers():
+                        if name in saved_buffers:
+                            buf.copy_(saved_buffers[name])
 
     def train_batch(self, batch):
         """每个 batch 的训练入口；MeanFlow 直接联合更新，旧分支才先执行 FM Teacher step。"""
         self.policy.train()
         # DataLoader 返回 CPU batch；搬到训练设备后只提取一次 condition。
         batch = batch_to_device(batch, self.device)
-        condition = self.condition(batch)
+        obs_depth, obs_state = self._perturb_observation(batch)
+        use_edge_aux = (
+            getattr(self.policy, "edge_aux_decoder", None) is not None
+            and self.configuration.lambda_edge_aux > 0.0
+        )
+        use_online_rand = (
+            self.is_sde_meanflow
+            and self.configuration.online_state_randomization
+            and getattr(self.policy, "temporal_memory", None) is None
+        )
+        if use_edge_aux or use_online_rand:
+            condition, depth_feature = self.condition(
+                batch, return_depth_feature=True, obs_depth=obs_depth, obs_state=obs_state)
+        else:
+            condition, depth_feature = self.condition(
+                batch, obs_depth=obs_depth, obs_state=obs_state), None
+        offline_condition = None
+        online_batch = None
+        online_obs_state = obs_state
+        if use_online_rand:
+            offline_condition = condition
+            online_state = self._sample_online_random_state(batch)
+            online_batch = {**batch, "state": online_state}
+            if self.configuration.state_vel_noise_std > 0.0:
+                online_obs_state = online_state.clone()
+                v_noise = float(self.configuration.state_vel_noise_std) * torch.randn(
+                    online_obs_state[:, :3].shape, device=online_obs_state.device,
+                    dtype=online_obs_state.dtype, generator=self.student_generator)
+                online_obs_state[:, :3] = online_obs_state[:, :3] + v_noise
+            else:
+                online_obs_state = online_state
+            condition = self.policy.condition_from_depth_feature(depth_feature, online_obs_state)
         # MeanFlow 提前返回，后面的 fm_step/Teacher 采样完全不执行。
         if self.is_meanflow:
-            record = self.student_step(batch, condition)
+            record = self.student_step(
+                batch, condition, depth_feature=depth_feature, obs_state=online_obs_state,
+                offline_condition=offline_condition, online_batch=online_batch)
             self.progress["global_step"] += 1
             return {**record, "step": self.progress["global_step"]}
         fm, fm_norm, dimensions = self.fm_step(batch, condition)
-        record = self.student_step(batch, condition)
+        record = self.student_step(batch, condition, depth_feature=depth_feature, obs_state=obs_state)
         # 一次 global_step 包含 FM 尝试更新和 Student 更新；FM 全无效时其更新计数可以少一些。
         self.progress["global_step"] += 1
         return {**record, **dimensions, "fm": fm, "fm_gradient_norm": fm_norm,
@@ -238,11 +629,19 @@ class AeroFlowTrainer:
             noise = torch.randn(n, 15, self.configuration.k_train, 9,
                                 generator=generator, device=self.device)
         loss_generator = torch.Generator(device=self.device).manual_seed(self.configuration.seed + 101)
-        _, terms, _, _, _, _ = self.forward_and_compute_loss(batch, noise=noise, loss_generator=loss_generator)
+        sde_diag_gen = (torch.Generator(device=self.device).manual_seed(self.configuration.seed + 103)
+                        if self.is_sde_meanflow else None)
+        _, terms, _, _, _, _ = self.forward_and_compute_loss(
+            batch, noise=noise, loss_generator=loss_generator, sde_generator=sde_diag_gen)
         # 只对比两种损失在生成 head 参数上的梯度，不包含主干，也不包含评分任务的梯度。
         # autograd.grad 不写 parameter.grad，cosine<0 说明该次两个方向有冲突。
         distribution_name = "meanflow" if self.is_meanflow else "distill"
-        metrics = gradient_pair_metrics(terms[distribution_name], terms["trajectory"], self.policy.student_head.parameters())
+        diag_params = (
+            self.policy.temporal_memory.parameters()
+            if self.configuration.temporal_only
+            else self.policy.student_head.parameters()
+        )
+        metrics = gradient_pair_metrics(terms[distribution_name], terms["trajectory"], diag_params)
         if self.is_meanflow:
             metrics["meanflow_gradient_norm"] = metrics.pop("distill_gradient_norm")
         coefficient = self.configuration.lambda_mf if self.is_meanflow else self.configuration.lambda_distill
@@ -266,8 +665,10 @@ class AeroFlowTrainer:
         collected = defaultdict(list)
         loss_sum, fm_dimensions_sum = defaultdict(float), defaultdict(float)
         fm_sum, fm_count, offset = 0., 0, 0
-        # 每次重置独立种子，让验证 MFI/FM 的目标/时间采样可比较，不影响训练序列。
+        # 每次重置独立种子，让验证 MFI/FM 与 SDE 管采样可比较，不影响训练序列。
         generator = torch.Generator(device=self.device).manual_seed(self.configuration.seed + 100)
+        sde_eval_generator = (torch.Generator(device=self.device).manual_seed(self.configuration.seed + 102)
+                              if self.is_sde_meanflow else None)
         # t=1 的生成 noise 则来自磁盘固定样本；与随机时间的分布监督噪声区分。
         validation_task = None
         if self.progress_display is not None:
@@ -278,7 +679,8 @@ class AeroFlowTrainer:
             n = len(condition)
             # offset 与诊断集顺序同步推进，让每条观测每次验证都拿到相同的 K_eval 条噪声。
             noise = self.data.noises[split][offset:offset+n].to(self.device)
-            _, terms, _, prediction, costs, teacher_e = self.forward_and_compute_loss(batch, condition, noise, loss_generator=generator)
+            _, terms, _, prediction, costs, teacher_e = self.forward_and_compute_loss(
+                batch, condition, noise, loss_generator=generator, sde_generator=sde_eval_generator)
             for key, value in terms.items():
                 # 按本 batch 观测数加权，避免最后一个小 batch 与完整 batch 占同样权重。
                 # 这里统计 batch 损失的观测加权均值；FM 另按有效 primitive 数加权。
@@ -287,10 +689,18 @@ class AeroFlowTrainer:
             teacher_costs = (None if self.is_meanflow else
                              canonical_true_planning_cost(self.policy, self.yopo_loss, teacher_e, batch))
             # AERO 基线按原 head 的预测评分选择；不拿真实成本最优的 AERO 当部署基线。
-            reference_condition = (self.reference_aero.extract_condition(batch["depth"], batch["state"])
-                                   if self.reference_aero is not None else condition)
+            if self.reference_aero is not None:
+                ref_depth = batch["depth"][:, 0] if batch["depth"].ndim == 5 else batch["depth"]
+                if self.reference_aero.image_backbone.cnn.conv1.in_channels == 3:
+                    ref_depth = depth_to_log_metric(ref_depth)
+                reference_condition = self.reference_aero.extract_condition(ref_depth, batch["state"])
+            else:
+                reference_condition = condition
             aero_e, aero_scores = self.policy.baseline_from_condition(reference_condition)
-            aero_costs = canonical_true_planning_cost(self.policy, self.yopo_loss, aero_e, batch)
+            aero_costs = canonical_true_planning_cost(
+                self.policy, self.yopo_loss, aero_e, batch,
+                vertical_goal_weight=float(getattr(self.configuration, "vertical_goal_weight", 0.0)),
+                vertical_goal_deadzone_m=float(getattr(self.configuration, "vertical_goal_deadzone_m", 0.0)))
             fm, fm_details = ((None, {}) if self.is_meanflow else
                               flow_matching_loss(self.policy.flow_head, condition, batch, generator))
             valid_count = int(batch["flow_primitive_valid"].sum())
@@ -307,6 +717,16 @@ class AeroFlowTrainer:
                    "target_mask": batch["flow_target_valid_mask"], "target_weights": batch["flow_target_weights"]}
             if teacher_e is not None:
                 row.update(teacher_e=teacher_e, teacher_total=teacher_costs["total"])
+            if self.is_sde_meanflow:
+                lookahead_op = self.policy.student_head.lookahead_op
+                target_phys = self.policy.state_transform.pred_to_endstate_flow(
+                    batch["flow_target_params"].clamp(-1.0, 1.0))
+                row.update(
+                    sde_u=prediction["sde_u"],
+                    sde_sigma=prediction["sde_sigma"],
+                    achieved_u=lookahead_op.acceleration_at(costs["physical_terminal"], batch["state"]),
+                    target_u=lookahead_op.acceleration_at(target_phys, batch["state"]),
+                )
             row.update({f"true_{name}": value for name, value in costs["components"].items()})
             for key, value in row.items():
                 # 移到 CPU 累积完整诊断集，避免让所有评估结果长期占用 GPU 显存。
@@ -331,25 +751,32 @@ class AeroFlowTrainer:
         return result
 
     def evaluate_and_save(self):
-        """比较实际选中轨迹的真实成本；best 不是最低 FM、最低总 loss 或最低 oracle。"""
-        record = {"step": self.progress["global_step"], "train": self.eval_one_epoch("train"),
-                  "val": self.eval_one_epoch("val")}
+        """比较实际选中轨迹的真实成本；启用 EMA 时对 EMA 权重评估并导出（含 BN 重校准）推理快照。"""
+        is_best = False
+        with self.ema_context(recalibrate_bn=True):
+            record = {"step": self.progress["global_step"], "train": self.eval_one_epoch("train"),
+                      "val": self.eval_one_epoch("val")}
+            # best 规则：默认按选中轨迹真实 J；safety_score_guarded 额外防评分过拟合与乐观偏置反弹。
+            selected_true = record["val"]["selection"]["global"]["selection"]["J_selected_true"]["mean"]
+            val_score = float(record["val"].get("loss", {}).get("score", 0.0))
+            val_err_mean = float(record["val"]["selection"]["global"]["regression"]["error"]["mean"])
+            val_sel_safe = float(record["val"]["safety"]["global"]["selected_J_safe"]["mean"])
+            if self.configuration.best_selection_metric == "safety_score_guarded":
+                selected = selected_true + 0.5 * val_sel_safe + 1.0 * val_score + 0.5 * max(0.0, -val_err_mean)
+            else:
+                selected = selected_true
+            if self.best_selected_cost is None or selected < self.best_selected_cost:
+                self.best_selected_cost = selected
+                is_best = True
+                save_inference_checkpoint(self.run_dir / "best_inference.pt", self)
         self.history["evaluation"].append(record)
-        # best 规则：先按生成网络的 c 选轨迹，再对选中轨迹的真实 J 在固定 val 集求平均。
-        # 不是直接取所有候选中真实 J 最低的 oracle，也不是闭环飞行成功率。
-        selected = record["val"]["selection"]["global"]["selection"]["J_selected_true"]["mean"]
-        # Flow/Student 候选池都在变化；不能照搬 Phase 9 的 best-regret 选择规则。
-        if self.best_selected_cost is None or selected < self.best_selected_cost:
-            self.best_selected_cost = selected
-            # 暂停逐次 best 历史快照，仅覆盖保存最新 best，避免大量占用磁盘。
-            # best_path = self.run_dir / f"best_step_{record['step']:07d}.pt"
-            # save_checkpoint(best_path, self)
+        if is_best:
             best_path = self.run_dir / "best.pt"
             self.best_checkpoint = str(best_path.resolve())
             save_checkpoint(best_path, self)
-            save_inference_checkpoint(self.run_dir / "best_inference.pt", self)
-        print(f"[validation step {record['step']}] selected true cost={selected:.6f}, "
-              f"best={self.best_selected_cost:.6f}", flush=True)
+        print(f"[validation step {record['step']}] metric({self.configuration.best_selection_metric})={selected:.6f} "
+              f"(J_true={selected_true:.4f}, J_safe={val_sel_safe:.4f}, val_score={val_score:.4f}, "
+              f"err_mean={val_err_mean:+.4f}), best={self.best_selected_cost:.6f}", flush=True)
         if self.wandb_logger is not None:
             self.wandb_logger.log_evaluation(record, self.best_selected_cost)
         self.write_metrics()
@@ -414,9 +841,12 @@ class AeroFlowTrainer:
                     **({"lr/backbone": self.optimizer_student.param_groups[1]["lr"]}
                        if len(self.optimizer_student.param_groups) > 1 else {})})
             if step % self.configuration.log_interval == 0:
+                extra = (f" sde_drift={record['sde_drift']:.4f} sde_diff={record['sde_diff']:.4f} "
+                         f"follow_mae={record['sde_follow_mae_mps2']:.3f} sig={record['sde_sigma_mean']:.3f}"
+                         if self.is_sde_meanflow else "")
                 print((f"[step {step}] MeanFlow={record['meanflow']:.5f} " if self.is_meanflow else
                        f"[step {step}] FM={record['fm']} distill={record['distill']:.5f} ") +
-                      f"trajectory={record['trajectory']:.5f} score={record['score']:.5f}", flush=True)
+                      f"trajectory={record['trajectory']:.5f} score={record['score']:.5f}{extra}", flush=True)
             if step % self.configuration.gradient_interval == 0:
                 self.gradient_diagnostics()
             # 取模为 0 表示到达固定步数间隔；可能在一个 epoch 内验证多次。
@@ -431,7 +861,8 @@ class AeroFlowTrainer:
             if self.progress["epoch"] == epoch + 1 and (epoch + 1) % 20 == 0:
                 # 仅保存 epoch20/40/60...；中途截断不保存未完成轮次的快照。
                 save_checkpoint(self.run_dir / f"epoch{epoch + 1}.pth", self)
-                save_inference_checkpoint(self.run_dir / f"epoch{epoch + 1}_inference.pt", self)
+                with self.ema_context(recalibrate_bn=True):
+                    save_inference_checkpoint(self.run_dir / f"epoch{epoch + 1}_inference.pt", self)
             epoch_step += 1
             if self.progress_display is not None:
                 self.progress_display.update_training(step, epoch_step)
@@ -465,10 +896,19 @@ class AeroFlowTrainer:
         # 训练报找不到 diagnostic_manifest.json 时会停在这里；还没进入 batch 更新循环。
         if resume and self.configuration.init_checkpoint:
             raise ValueError("resume and init_checkpoint cannot be used together")
-        self.data = AeroFlowData(self.configuration)
+        self.data = (
+            AeroFlowSequenceData(self.configuration)
+            if self.configuration.sequence_dataset_dir
+            else AeroFlowData(self.configuration)
+        )
         self.identity = self.data.identity
         if self.initialization_source:
-            for key in ("aero_checkpoint_sha256", "target_v2_generation_fingerprint_sha256", "target_v2_manifest_sha256"):
+            required_keys = (
+                ("aero_checkpoint_sha256",)
+                if self.configuration.sequence_dataset_dir
+                else ("aero_checkpoint_sha256", "target_v2_generation_fingerprint_sha256", "target_v2_manifest_sha256")
+            )
+            for key in required_keys:
                 if self.initialization_source["identity"].get(key) != self.identity.get(key):
                     raise ValueError(f"Initialization dataset identity mismatch: {key}")
         # 先记录缓存清单，结束时对照检查输入目录是否被训练意外修改。
@@ -515,6 +955,7 @@ class AeroFlowTrainer:
         total_steps = steps_per_epoch * self.configuration.epochs
         if self.configuration.max_updates:
             total_steps = min(total_steps, self.configuration.max_updates)
+        self.total_lr_steps = total_steps
         if self.progress_display is not None:
             self.progress_display.prepare_training(max(total_steps, self.progress["global_step"]),
                                                     self.progress["global_step"])
@@ -534,7 +975,8 @@ class AeroFlowTrainer:
                 self.evaluate_and_save()
             # final 表示本次运行结束时的状态，不保证优于 best；max_updates 截断也会写 final。
             save_checkpoint(self.run_dir / "final.pt", self)
-            save_inference_checkpoint(self.run_dir / "final_inference.pt", self)
+            with self.ema_context(recalibrate_bn=True):
+                save_inference_checkpoint(self.run_dir / "final_inference.pt", self)
             status = "complete" if self.progress["epoch"] >= self.configuration.epochs else "bounded_run_complete"
         finally:
             # 无论训练是否成功都尽量落盘诊断并审计输入；失败不会保存为一个成功的 final。

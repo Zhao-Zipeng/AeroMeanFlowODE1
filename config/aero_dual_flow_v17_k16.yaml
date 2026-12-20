@@ -1,0 +1,112 @@
+# AeroDualFlow V17（与 V16 严格对照：唯一差异为 k_train=16, k_eval=16，150 epoch 从头训练）：
+# - 所有架构与损失与 V16 完全一致：
+#   soft_tanh (margin=0.60) + lambda_oor=0.25 + Group-DRO (4 env) + safety_cost_scale=1.5 +
+#   AdamW (wd=1e-4) + critic_dropout=0.15 + score_underestimate_weight=2.5 + safety_score_guarded
+# - 唯一变量：k_train=16, k_eval=16（240 候选，复现 AeroMeanFlowTIO 的 K=16 密集多模态覆盖，与 V16 K=4 形成严格消融对照）
+#
+# 快速核对配置：/home/zp/.conda/envs/aero/bin/python train_aero_flow.py --config config/aero_dual_flow_v17_k16.yaml --check-config
+
+method: sde_meanflow
+initialization: aero_only
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth
+cache_dir: flow_targets_v2_full
+diagnostic_dir: outputs/flow_phase7_10B
+save_dir: saved
+
+device: cuda:0
+seed: 42
+epochs: 150
+batch_size: 64
+num_workers: 4
+backbone_mode: full
+backbone_train_bn: true
+backbone_lr: 0.00005
+student_hidden_dim: 256
+student_lr: 0.0002
+weight_decay: 0.0001
+lr_schedule: cosine
+lr_min_ratio: 0.05
+lr_warmup_steps: 1000
+ema_decay: 0.999
+k_train: 16
+k_eval: 16
+
+# 表征层（3ch Log-Metric + 多尺度细杆回流 + 15-token 空间自注意力 + 训练期轮廓去噪辅助头）
+depth_input_mode: log_metric
+use_multiscale_depth: true
+use_spatial_context: true
+lambda_edge_aux: 0.2
+edge_aux_sobel_weight: 1.0
+temporal_frames: 1
+
+# 远端条件单步 MeanFlow-JVP + C^2 光滑有界输出（零死梯度）
+meanflow_time_embed_dim: 64
+meanflow_time_steps: 50
+meanflow_adaptive_power: 0.2
+meanflow_epsilon: 0.0001
+output_bound_mode: soft_tanh
+output_bound_margin: 0.60
+
+# 近端 0.10s 收缩式局部动作 SDE 管 + 正则化防过拟合解耦评分头
+sde_hidden_dim: 128
+sde_lookahead_dt: 0.10
+sde_rho: 1.0
+sde_sigma_init: 1.0
+sde_gain_min: 0.1
+sde_gain_max: 3.0
+sde_beta: 0.2
+sde_diffusion_mode: learned
+sde_terminal_mode: jvp
+decoupled_critic: true
+critic_dropout: 0.15
+sde_cost_quantile: 0.5
+sde_cost_drift_weight: 1.0
+sde_cost_diff_weight: 0.5
+sde_anchor_noise_std: 0.3
+sde_anchor_noise_prob: 0.5
+sde_anchor_decay: 0.3
+depth_noise_std: 0.015
+depth_dropout_prob: 0.03
+state_vel_noise_std: 0.10
+
+# 联合损失外层权重 + 4 环境 Group-DRO + 1.5x ESDF 安全对齐
+lambda_mf: 0.30
+lambda_distill: 0.0
+trajectory_weight: 2.0
+trajectory_weighting: harmonic
+safety_cost_scale: 1.5
+use_group_dro: true
+dro_step_size: 0.01
+dro_num_groups: 4
+dro_min_weight: 0.05
+score_weight: 1.2
+score_underestimate_weight: 2.5
+lambda_sde_drift: 0.50
+lambda_sde_diff: 0.20
+lambda_sde_follow: 1.20
+lambda_disp: 0.10
+disp_tau: 0.5
+vertical_goal_weight: 0.03
+lambda_oor: 0.25
+oor_margin: 0.90
+
+# 评分系统内部权重
+lambda_rank: 0.1
+lambda_safe: 0.8
+lambda_safe_rank: 0.15
+tau_plan: 0.2
+tau_rank: 0.2
+tau_safe: 0.2
+
+log_interval: 500
+eval_interval: 2500
+best_selection_metric: safety_score_guarded
+save_interval: 10000
+gradient_interval: 5000
+gradient_batch_size: 2
+progress_bar: true
+
+wandb_project: AERO-DualFlow
+wandb_mode: online
+wandb_log_interval: 10
+max_updates: 0

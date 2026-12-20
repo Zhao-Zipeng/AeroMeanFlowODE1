@@ -5,6 +5,7 @@ MeanFlow 调用 canonical_true_planning_cost 及所选轨迹归约；
 """
 
 import torch
+from torch.nn import functional as F
 
 from policy.state_transform import state_body2world
 
@@ -40,13 +41,15 @@ def _as_vector(value, count, name):
     return value
 
 
-def canonical_true_planning_cost(model, objective, normalized_candidates, batch):
+def canonical_true_planning_cost(model, objective, normalized_candidates, batch,
+                                 vertical_goal_weight=0.0, vertical_goal_deadzone_m=0.0,
+                                 safety_cost_scale=1.0):
     """Reuse StateTransform and YOPOLoss with the stable seed-major 15-primitive layout.
 
     MeanFlow 的轨迹/评分标签、原 AERO 基线以及旧 Teacher/Student 评估共用此函数：
     raw e [B,15,K,9] -> clamp -> body terminal -> world terminal -> Poly5/YOPOLoss。
-    只转换候选表示，不 detach；是否建立图由调用方决定。
-    valid_candidates 仅表示所有数值有限，不是无碰撞标记或 ESDF 域内标记。
+    当 vertical_goal_weight > 0 时，对终点世界系高度偏离 goal_z 施加常驻 Smooth-L1 惩罚，
+    堵死远端 GuidanceLoss (perp_weight=0) 的爬天逃逸漏洞，同时保持默认 0.0 100% 兼容历史实验。
     """
     if (normalized_candidates.ndim != 4 or normalized_candidates.shape[1] != 15
             or normalized_candidates.shape[-1] != 9):
@@ -92,10 +95,22 @@ def canonical_true_planning_cost(model, objective, normalized_candidates, batch)
     map_groups = map_id[:, None].expand(-1, candidates, -1).reshape(batch_size * candidates, 3)
     # YOPOLoss 计算平滑、避障、目标引导三部分；这里返回的分量已经含原损失权重。
     smooth, safe, guidance = objective(initial, terminal, goal, map_groups)
+    guidance = _as_vector(guidance, flat_count, 'goal')
+    if float(vertical_goal_weight) > 0.0:
+        z_diff = (terminal_position[:, 2] - goal[:, 2]).abs()
+        deadzone = float(vertical_goal_deadzone_m)
+        if deadzone > 0.0:
+            z_diff = F.relu(z_diff - deadzone)
+        z_pen = float(vertical_goal_weight) * F.smooth_l1_loss(
+            z_diff, torch.zeros_like(z_diff), beta=0.5, reduction='none')
+        guidance = guidance + z_pen
+    safe_vec = _as_vector(safe, flat_count, 'safe')
+    if float(safety_cost_scale) != 1.0:
+        safe_vec = safe_vec * float(safety_cost_scale)
     components = {
-        'safe': _as_vector(safe, flat_count, 'safe'),
+        'safe': safe_vec,
         'smooth': _as_vector(smooth, flat_count, 'smooth'),
-        'goal': _as_vector(guidance, flat_count, 'goal'),
+        'goal': guidance,
     }
     # 将成本从计算时的 [B,K,15] 转回网络使用的 [B,15,K]，否则 c 的标签会错位。
     components = {name: value.reshape(batch_size, candidates, 15).transpose(1, 2)
@@ -120,7 +135,7 @@ def canonical_true_planning_cost(model, objective, normalized_candidates, batch)
 
 
 def detached_softmin_planning_loss(plan_cost, valid_candidates, primitive_valid=None,
-                                   tau_plan=0.2):
+                                   tau_plan=0.2, obs_weights=None):
     """Per-primitive SoftMin: detach weights, never the true planning costs.
 
     每个 primitive 在 K 维取 softmax(-J/tau)，然后加权成本、平均所有有效 primitive。
@@ -147,7 +162,12 @@ def detached_softmin_planning_loss(plan_cost, valid_candidates, primitive_valid=
     primitive_loss = (weights * plan_cost).sum(-1)
     if not primitive_valid.any():
         raise ValueError('No valid primitive groups for planning loss')
-    loss = primitive_loss[primitive_valid].mean()
+    if obs_weights is None:
+        loss = primitive_loss[primitive_valid].mean()
+    else:
+        w_obs = obs_weights.to(primitive_loss.dtype)[:, None].expand_as(primitive_loss)
+        w_valid = w_obs.masked_fill(~primitive_valid, 0.0)
+        loss = (primitive_loss * w_valid).sum() / w_valid.sum().clamp_min(1e-8)
     if not torch.isfinite(loss):
         raise FloatingPointError('Non-finite detached SoftMin planning loss')
     return loss, {
@@ -159,7 +179,7 @@ def detached_softmin_planning_loss(plan_cost, valid_candidates, primitive_valid=
     }
 
 
-def detached_harmonic_planning_loss(plan_cost, valid_candidates, primitive_valid=None):
+def detached_harmonic_planning_loss(plan_cost, valid_candidates, primitive_valid=None, obs_weights=None):
     """Per-primitive harmonic Best-of-k cost, with symmetric exact-tie gradients.
 
     对 K 个独立候选的所有 m 元子集平均最小成本，再对 m=1..K 按 1/m 组合，
@@ -203,7 +223,12 @@ def detached_harmonic_planning_loss(plan_cost, valid_candidates, primitive_valid
         weights.masked_fill_(~valid_candidates, 0)
 
     primitive_loss = (weights * plan_cost).sum(-1)
-    loss = primitive_loss[primitive_valid].mean()
+    if obs_weights is None:
+        loss = primitive_loss[primitive_valid].mean()
+    else:
+        w_obs = obs_weights.to(primitive_loss.dtype)[:, None].expand_as(primitive_loss)
+        w_valid = w_obs.masked_fill(~primitive_valid, 0.0)
+        loss = (primitive_loss * w_valid).sum() / w_valid.sum().clamp_min(1e-8)
     if not torch.isfinite(loss):
         raise FloatingPointError('Non-finite harmonic planning loss')
     return loss, {

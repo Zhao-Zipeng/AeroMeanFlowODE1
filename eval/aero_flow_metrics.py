@@ -103,4 +103,16 @@ def evaluate_collected(values, transform, generator_name="student"):
         planning.update(teacher_oracle=summary(values["teacher_total"].flatten(1).amin(-1)),
                         teacher_mean_candidate_cost=values["teacher_total"].mean().item(),
                         paired_raw_terminal_mse=(values["student_e"] - values["teacher_e"]).square().mean().item())
+    if "sde_u" in values and "achieved_u" in values and "target_u" in values:
+        weights = values["target_weights"].float() * values["target_mask"].float()
+        multi = (weights > 0).sum(-1) > 1
+        if multi.any():
+            prop_cov = (weights * torch.cdist(values["target_u"], values["sde_u"]).amin(-1)).sum(-1)[multi]
+            ach_cov = (weights * torch.cdist(values["target_u"], values["achieved_u"]).amin(-1)).sum(-1)[multi]
+            planning["sde_proposal_action_coverage_mps2"] = summary(prop_cov)
+            planning["sde_achieved_action_coverage_mps2"] = summary(ach_cov)
+        follow_err = (values["achieved_u"] - values["sde_u"]).norm(dim=-1)
+        planning["sde_follow_error_mps2"] = summary(follow_err)
+        if "sde_sigma" in values:
+            planning["sde_sigma_mps2"] = summary(values["sde_sigma"])
     return {"selection": selection, "safety": safety, "distribution": distributions, "planning": planning}

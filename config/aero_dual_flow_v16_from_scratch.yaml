@@ -1,0 +1,118 @@
+# AeroDualFlow V16（从头 150 epoch 根治架构重训：四大诊断硬伤一次性彻底解决）：
+# - 硬伤 1（Critic OOD 严重过拟合 + 乐观偏置）：
+#   1) 开启 AdamW weight_decay=1e-4 + critic_dropout=0.15 + score_underestimate_weight=2.5 + best_selection_metric=safety_score_guarded
+#   2) 候选数从 K=8 (120 选 1) 精简为 K=4 (60 选 1)：减半乐观偏置、推理提速 ~2x (4.8ms -> ~2.6ms)，仍保留每方向 4 模态
+# - 硬伤 2（89% 选中轨迹硬截断 clamp 死梯度）：
+#   3) output_bound_mode=soft_tanh (C^2 光滑有界映射，[-0.80, 0.80] 精确恒等，外侧光滑 tanh 进 (-1,1)) + lambda_oor=0.25 (oor_margin=0.90)
+#      彻底消除边界死梯度，让飞机在密障中自然学会自适应降速与安全绕行
+# - 硬伤 3（ESDF 排斥力被稀释 + 缺少难例加权）：
+#   4) safety_cost_scale=1.5 + trajectory_weight=2.0 + 启用 4 环境 Group-DRO (use_group_dro=true, dro_step_size=0.01)
+#   5) 温和收紧离线模仿占比 (lambda_mf=0.30, lambda_sde_drift=0.50, lambda_sde_follow=1.20, sde_cost_drift_weight=1.0)
+# - 完整 150 epoch 从头训练（Cosine LR + EMA 0.999 + 3ch Log-Metric + MultiScale + SpatialContext + EdgeAux）
+#
+# 快速核对配置：/home/zp/.conda/envs/aero/bin/python train_aero_flow.py --config config/aero_dual_flow_v16_from_scratch.yaml --check-config
+
+method: sde_meanflow
+initialization: aero_only
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth
+cache_dir: flow_targets_v2_full
+diagnostic_dir: outputs/flow_phase7_10B
+save_dir: saved
+
+device: cuda:0
+seed: 42
+epochs: 150
+batch_size: 64
+num_workers: 6
+backbone_mode: full
+backbone_train_bn: true
+backbone_lr: 0.00005
+student_hidden_dim: 256
+student_lr: 0.0002
+weight_decay: 0.0001
+lr_schedule: cosine
+lr_min_ratio: 0.05
+lr_warmup_steps: 1000
+ema_decay: 0.999
+k_train: 4
+k_eval: 4
+
+# 表征层（3ch Log-Metric + 多尺度细杆回流 + 15-token 空间自注意力 + 训练期轮廓去噪辅助头）
+depth_input_mode: log_metric
+use_multiscale_depth: true
+use_spatial_context: true
+lambda_edge_aux: 0.2
+edge_aux_sobel_weight: 1.0
+temporal_frames: 1
+
+# 远端条件单步 MeanFlow-JVP + C^2 光滑有界输出（零死梯度）
+meanflow_time_embed_dim: 64
+meanflow_time_steps: 50
+meanflow_adaptive_power: 0.2
+meanflow_epsilon: 0.0001
+output_bound_mode: soft_tanh
+output_bound_margin: 0.60
+
+# 近端 0.10s 收缩式局部动作 SDE 管 + 正则化防过拟合解耦评分头
+sde_hidden_dim: 128
+sde_lookahead_dt: 0.10
+sde_rho: 1.0
+sde_sigma_init: 1.0
+sde_gain_min: 0.1
+sde_gain_max: 3.0
+sde_beta: 0.2
+sde_diffusion_mode: learned
+sde_terminal_mode: jvp
+decoupled_critic: true
+critic_dropout: 0.15
+sde_cost_quantile: 0.5
+sde_cost_drift_weight: 1.0
+sde_cost_diff_weight: 0.5
+sde_anchor_noise_std: 0.3
+sde_anchor_noise_prob: 0.5
+sde_anchor_decay: 0.3
+depth_noise_std: 0.015
+depth_dropout_prob: 0.03
+state_vel_noise_std: 0.10
+
+# 联合损失外层权重 + 4 环境 Group-DRO + 1.5x ESDF 安全对齐
+lambda_mf: 0.30
+lambda_distill: 0.0
+trajectory_weight: 2.0
+trajectory_weighting: harmonic
+safety_cost_scale: 1.5
+use_group_dro: true
+dro_step_size: 0.01
+dro_num_groups: 4
+dro_min_weight: 0.05
+score_weight: 1.2
+score_underestimate_weight: 2.5
+lambda_sde_drift: 0.50
+lambda_sde_diff: 0.20
+lambda_sde_follow: 1.20
+lambda_disp: 0.10
+disp_tau: 0.5
+vertical_goal_weight: 0.03
+lambda_oor: 0.25
+oor_margin: 0.90
+
+# 评分系统内部权重
+lambda_rank: 0.1
+lambda_safe: 0.8
+lambda_safe_rank: 0.15
+tau_plan: 0.2
+tau_rank: 0.2
+tau_safe: 0.2
+
+log_interval: 500
+eval_interval: 2500
+best_selection_metric: safety_score_guarded
+save_interval: 10000
+gradient_interval: 5000
+gradient_batch_size: 2
+progress_bar: true
+
+wandb_project: AERO-DualFlow
+wandb_mode: online
+wandb_log_interval: 10
+max_updates: 0

@@ -139,6 +139,7 @@ class AeroFlowNode(Node):
             return
         self.goal, self.goal_ready, self.arrived = goal, True, False
         self.polynomials, self.hold_position = None, None
+        self.planner.reset_memory()
         if self.position is not None:
             self.reference = np.stack((self.position, self.velocity, np.zeros(3)))
         self.get_logger().info(f"新目标：{goal.tolist()}")
@@ -164,7 +165,10 @@ class AeroFlowNode(Node):
             # 这段计时围住 planner.plan，包含输入张量准备、特征/Student 推理与结果转 CPU。
             # 上面的深度预处理和下面的世界系变换、Poly5 求解不在 inference_ms 内。
             infer_started = time.monotonic()
-            result = self.planner.plan(depth, state, return_all=bool(self.args.visualize))
+            result = self.planner.plan(
+                depth, state, world_pos=start[0], rotation_wc=rotation_wc,
+                goal_z=float(self.goal[2]), timestamp=started,
+                return_all=bool(self.args.visualize))
             inference_ms = (time.monotonic() - infer_started) * 1000.
             # 推理太慢时不让一个已经过时的状态生成新控制轨迹。
             if not self.odom_ready(time.monotonic()) or time.monotonic() - started > self.args.sensor_timeout:

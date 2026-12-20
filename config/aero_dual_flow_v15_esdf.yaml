@@ -1,0 +1,107 @@
+# AeroDualFlow V15（Stage-2 物理引导可微 ESDF 对齐精调）：
+# - 热启底座：从 V7_final (saved/AeroDualFlow_7/final_inference.pt) 热启动，不重头训，保留 Stage-1 的多模态拓扑与视觉表征
+# - 核心改动（部署零额外开销）：
+#   1) 释放 ESDF 排斥梯度：safety_cost_scale=2.0, trajectory_weight=2.5，消除 V7 71%~75% 的 <8cm 擦边碰撞，将 OI 从 0.60m 推向 0.80m+
+#   2) 解绑离线模仿拉扯：下调 lambda_mf (0.5->0.15), lambda_sde_drift (1.0->0.25), lambda_sde_follow (2.5->0.8)，
+#      提高在线正向 ESDF 优势权重 sde_cost_drift_weight (0.5->1.0)
+#   3) 重校准解耦评分头：score_weight=1.2, score_underestimate_weight=2.5, lambda_safe=0.8，抑制 120 候选乐观偏置
+#   4) 温和余弦精调：40 epoch + Cosine + EMA(0.999) + 低学习率 (backbone 1.5e-5, student 8e-5)
+#
+# 快速核对配置：/home/zp/.conda/envs/aero/bin/python train_aero_flow.py --config config/aero_dual_flow_v15_esdf.yaml --check-config
+
+method: sde_meanflow
+initialization: aero_only
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth
+init_checkpoint: saved/AeroDualFlow_7/final_inference.pt
+cache_dir: flow_targets_v2_full
+diagnostic_dir: outputs/flow_phase7_10B
+save_dir: saved
+
+device: cuda:0
+seed: 42
+epochs: 40
+batch_size: 64
+num_workers: 6
+backbone_mode: full
+backbone_train_bn: true
+backbone_lr: 0.000015
+student_hidden_dim: 256
+student_lr: 0.00008
+lr_schedule: cosine
+lr_min_ratio: 0.05
+lr_warmup_steps: 500
+ema_decay: 0.999
+k_train: 8
+k_eval: 8
+
+# 表征层与 V7 完全一致（部署零新增计算）
+depth_input_mode: log_metric
+use_multiscale_depth: true
+use_spatial_context: true
+lambda_edge_aux: 0.2
+edge_aux_sobel_weight: 1.0
+temporal_frames: 1
+
+# 远端条件单步 MeanFlow-JVP（保留多模态锚定，大幅降低对 ESDF 排斥的反向拉扯）
+meanflow_time_embed_dim: 64
+meanflow_time_steps: 50
+meanflow_adaptive_power: 0.2
+meanflow_epsilon: 0.0001
+
+# 近端 0.10s 收缩式局部动作 SDE 管 + 解耦轨迹感知评分头
+sde_hidden_dim: 128
+sde_lookahead_dt: 0.10
+sde_rho: 1.0
+sde_sigma_init: 1.0
+sde_gain_min: 0.1
+sde_gain_max: 3.0
+sde_beta: 0.2
+sde_diffusion_mode: learned
+sde_terminal_mode: jvp
+decoupled_critic: true
+sde_cost_quantile: 0.5
+sde_cost_drift_weight: 1.0
+sde_cost_diff_weight: 0.5
+sde_anchor_noise_std: 0.3
+sde_anchor_noise_prob: 0.5
+sde_anchor_decay: 0.3
+depth_noise_std: 0.015
+depth_dropout_prob: 0.03
+state_vel_noise_std: 0.10
+
+# Stage-2 联合损失外层权重（增强可微 ESDF 安全对齐 + 解绑离线拉扯）
+lambda_mf: 0.15
+lambda_distill: 0.0
+trajectory_weight: 2.5
+trajectory_weighting: harmonic
+safety_cost_scale: 2.0
+score_weight: 1.2
+score_underestimate_weight: 2.5
+lambda_sde_drift: 0.25
+lambda_sde_diff: 0.2
+lambda_sde_follow: 0.8
+lambda_disp: 0.1
+disp_tau: 0.5
+vertical_goal_weight: 0.03
+lambda_oor: 0.05
+oor_margin: 0.95
+
+# 评分系统内部权重
+lambda_rank: 0.1
+lambda_safe: 0.8
+lambda_safe_rank: 0.15
+tau_plan: 0.2
+tau_rank: 0.2
+tau_safe: 0.2
+
+log_interval: 500
+eval_interval: 2500
+save_interval: 10000
+gradient_interval: 5000
+gradient_batch_size: 2
+progress_bar: true
+
+wandb_project: AERO-DualFlow
+wandb_mode: online
+wandb_log_interval: 10
+max_updates: 0

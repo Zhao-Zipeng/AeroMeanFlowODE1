@@ -31,6 +31,11 @@ def validate_student_config(cfg):
         raise ValueError("num_samples 必须为正整数")
     if planner.get("noise_mode", "fresh") not in ("fresh", "fixed"):
         raise ValueError("noise_mode 必须为 fresh/fixed")
+    if not isinstance(planner.get("deterministic_sde", False), bool):
+        raise ValueError("planner.deterministic_sde 必须为布尔值")
+    for key in ("safety_cost_weight", "vertical_penalty_weight"):
+        if key in planner and (not math.isfinite(float(planner[key])) or float(planner[key]) < 0):
+            raise ValueError(f"planner.{key} 必须为有限非负数")
     if not isinstance(cfg["experiment"]["seed"], int) or not 0 <= cfg["experiment"]["seed"] < 2**32:
         raise ValueError("seed 必须是 [0,2**32) 的整数")
     for section, keys in {
@@ -48,6 +53,9 @@ def validate_student_config(cfg):
     for section, key in (("flight", "planner_engagement_delay_sec"), ("runtime", "inter_trial_settle_sec")):
         if not math.isfinite(float(cfg[section][key])) or float(cfg[section][key]) < 0:
             raise ValueError(f"{section}.{key} 必须非负且有限")
+    retries = cfg["runtime"].get("max_preflight_retries", 0)
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise ValueError("runtime.max_preflight_retries 必须为非负整数")
     if not math.isfinite(float(planner.get("pitch_angle_deg", 0.))):
         raise ValueError("pitch_angle_deg 必须有限")
     height = planner.get("fixed_height_m")
@@ -148,6 +156,9 @@ def prepare_student_output(cfg, checkpoint, output, resume):
     """
     # 复制后再删非身份字段，避免清理操作反过来修改本次实际运行配置。
     identity_cfg = copy.deepcopy(cfg)
+    # 旧清单未记录此字段，显式 false 与缺省配置对应同一部署模式。
+    if not identity_cfg["planner"].get("deterministic_sde", False):
+        identity_cfg["planner"].pop("deterministic_sde", None)
     for key in ("trials_per_scene", "resume", "output_dir"):
         identity_cfg["experiment"].pop(key, None)
     def file_hash(path):

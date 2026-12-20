@@ -1,0 +1,65 @@
+# NavRL (CBF 0.75m) 3-scene OOD benchmark config (forest / dense_clutter / inclines, 50 trials each)
+experiment:
+  output_dir: outputs/ood_3scenes_50
+  seed: 0
+  trials_per_scene: 50
+  resume: true
+
+scenes:
+  - {name: forest, map_index: 0}
+  - {name: dense_clutter, map_index: 0}
+  - {name: inclines, map_index: 0}
+
+flight:
+  start: [0.0, 0.0, 2.0]
+  goal: [100.0, 0.0, 2.0]
+  arrival_radius_m: 5.0
+  timeout_sec: 60.0
+  startup_timeout_sec: 180.0
+  planner_engagement_delay_sec: 2.0
+  motion_speed_threshold_mps: 0.005
+
+metrics:
+  collision_radius_m: 0.50
+  map_wait_timeout_sec: 40.0
+  odom_wait_timeout_sec: 30.0
+  terminate_on_collision: false
+  terminate_on_safety_hold: false
+  safety_hold_timeout_sec: 5.0
+
+planner:
+  mode: navrl
+  selection_policy: beta_mean_depth
+  device: cuda:0
+  action_limit: 2.0
+  acceleration_limit: 4.0
+  unknown_distance_m: 4.0
+  ctrl_topic: /so3_control/pos_cmd
+  ctrl_dt_sec: 0.02
+  sensor_timeout_sec: 0.5
+  world_frame: world
+
+runtime:
+  preflight_timeout_sec: 30.0
+  preflight_stable_duration_sec: 3.0
+  preflight_position_tolerance_m: 0.15
+  preflight_speed_threshold_mps: 0.08
+  inter_trial_settle_sec: 3.0
+  reject_existing_nodes: true
+  record_rosbag: true
+  rosbag_storage: sqlite3
+  rosbag_topics: [/sim/odom]
+  use_rviz: false
+  rviz_config: aero.rviz
+
+simulator:
+  controller_root: /home/zp/AERO/AERO_FLOW/Controller/src
+  sensor_root: /home/zp/AERO/AERO_FLOW/Simulator/src
+  dataset_root: /home/zp/AERO/AERO_FLOW/AeroMeanFlowODE1/data_process/comparison/maps_ceil65
+  sensor_config_template: /home/zp/AERO/AERO_FLOW/Simulator/src/config/config.yaml
+  controller_command: [ros2, launch, so3_quadrotor_simulator, simulator_attitude_control.launch.py]
+  sensor_command: [ros2, run, sensor_simulator, sensor_simulator_cuda]
+  odom_topic: /sim/odom
+  depth_topic: /depth_image
+  map_topic: /mock_map
+  planner_status_topic: /navrl/planner_status

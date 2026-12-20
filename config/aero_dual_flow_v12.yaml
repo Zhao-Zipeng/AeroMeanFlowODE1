@@ -1,0 +1,112 @@
+# AeroDualFlow V12（三场景全优终极交集：V7 3D 视觉升级 + 共享稳定主干 + EMA-BN 重校准 + 100 epochs）：
+# 基于 V4–V11 全矩阵消融与可视化定位的精准组合：
+#   1) 关闭已实锤导致 dense_clutter 抖动掉点（88%->60%）的独立评分头（decoupled_critic: false），
+#      恢复 V4/V10 的共享 shared_trunk 稳定评分与原版校准（score_underestimate_weight: 1.0）
+#   2) 完整保留真正解锁 inclines 85%+ 的 3D 视觉升级：
+#      use_multiscale_depth: true + use_spatial_context: true + backbone_train_bn: true
+#   3) 彻底修复 V7 的两大工程隐患：
+#      - 评估与导出推理快照前自动执行干净训练子集 EMA-BN Recalibration（消除 EMA 权重与带噪实时 BN 失配）
+#      - backbone_lr 降至 2e-5 + weight_decay: 1e-4 + 100 epochs Cosine LR / EMA (0.999)（充分收敛且防背图过拟合）
+#   4) 保留 V10 验证有效的 3D 越障通道（lambda_oor: 0.05, vertical_goal_weight: 0.05,
+#      vertical_goal_deadzone_m: 2.5）+ 温和观测扰动（depth_noise_std: 0.01, depth_dropout_prob: 0.02,
+#      state_vel_noise_std: 0.08）+ safety_score_guarded 选模
+#
+# 快速核对配置：python train_aero_flow.py --config config/aero_dual_flow_v12.yaml --check-config
+
+method: sde_meanflow
+initialization: aero_only
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth
+cache_dir: flow_targets_v2_full
+diagnostic_dir: outputs/flow_phase7_10B
+save_dir: saved
+
+device: cuda:0
+seed: 42
+epochs: 100
+batch_size: 64
+num_workers: 6
+backbone_mode: full
+backbone_train_bn: true
+backbone_lr: 0.00002
+student_hidden_dim: 256
+student_lr: 0.0002
+weight_decay: 0.0001
+lr_schedule: cosine
+lr_min_ratio: 0.05
+lr_warmup_steps: 1000
+ema_decay: 0.999
+k_train: 8
+k_eval: 8
+
+# V7 3D 视觉表征升级（3ch Log-Metric + 多尺度细杆回流 + 15-token 空间自注意力 + 解锁 BN + EMA-BN 重校准）
+depth_input_mode: log_metric
+use_multiscale_depth: true
+use_spatial_context: true
+lambda_edge_aux: 0.2
+edge_aux_sobel_weight: 1.0
+temporal_frames: 1
+
+# 远端条件单步 MeanFlow-JVP
+meanflow_time_embed_dim: 64
+meanflow_time_steps: 50
+meanflow_adaptive_power: 0.2
+meanflow_epsilon: 0.0001
+
+# 近端 0.10s 收缩式局部动作 SDE 管 + 共享稳定评分主干（关闭 decoupled_critic）+ 温和观测扰动
+sde_hidden_dim: 128
+sde_lookahead_dt: 0.10
+sde_rho: 1.0
+sde_sigma_init: 1.0
+sde_gain_min: 0.1
+sde_gain_max: 3.0
+sde_beta: 0.2
+sde_diffusion_mode: learned  # zero / fixed / learned
+sde_terminal_mode: jvp       # jvp / zero_jvp
+decoupled_critic: false      # 回归共享 shared_trunk，消除 dense_clutter 评分抖动
+sde_cost_quantile: 0.5
+sde_cost_drift_weight: 0.5
+sde_cost_diff_weight: 0.5
+sde_anchor_noise_std: 0.3
+sde_anchor_noise_prob: 0.5
+sde_anchor_decay: 0.3
+depth_noise_std: 0.01
+depth_dropout_prob: 0.02
+state_vel_noise_std: 0.08
+
+# 联合损失外层权重
+lambda_mf: 0.5
+lambda_distill: 0.0
+trajectory_weight: 1.5
+trajectory_weighting: harmonic
+score_weight: 1.0
+score_underestimate_weight: 1.0
+lambda_sde_drift: 1.0
+lambda_sde_diff: 0.2
+lambda_sde_follow: 2.5
+lambda_disp: 0.1
+disp_tau: 0.5
+vertical_goal_weight: 0.05
+vertical_goal_deadzone_m: 2.5
+lambda_oor: 0.05
+oor_margin: 0.95
+
+# 评分系统内部权重
+lambda_rank: 0.1
+lambda_safe: 0.5
+lambda_safe_rank: 0.1
+tau_plan: 0.2
+tau_rank: 0.2
+tau_safe: 0.2
+
+log_interval: 500
+eval_interval: 2500
+best_selection_metric: safety_score_guarded
+save_interval: 10000
+gradient_interval: 5000
+gradient_batch_size: 2
+progress_bar: true
+
+wandb_project: AERO-DualFlow
+wandb_mode: online
+wandb_log_interval: 10
+max_updates: 0

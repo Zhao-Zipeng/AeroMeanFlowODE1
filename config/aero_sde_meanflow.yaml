@@ -1,0 +1,68 @@
+# Action-Local SDE 引导的 AERO-MeanFlow / 0-JVP 轨迹规划配置。
+# 生效顺序：aero_flow_config.py 类默认值 < 本 YAML < 命令行显式覆盖。
+# 快速核对配置：python train_aero_flow.py --config config/aero_sde_meanflow.yaml --check-config
+
+method: sde_meanflow
+initialization: aero_only
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth
+cache_dir: flow_targets_v2_full
+diagnostic_dir: outputs/flow_phase7_10B
+save_dir: saved
+
+device: cuda:0
+seed: 42
+epochs: 5
+batch_size: 64
+num_workers: 4
+backbone_mode: full
+backbone_lr: 0.00001
+student_hidden_dim: 256
+student_lr: 0.0002
+k_train: 8
+k_eval: 8
+
+# MeanFlow 分布监督（sde_terminal_mode=jvp 时生效；zero_jvp 时退化为 0-JVP Huber 端点回归）
+meanflow_time_embed_dim: 64
+meanflow_time_steps: 50
+meanflow_adaptive_power: 0.2
+meanflow_epsilon: 0.0001
+
+# Action-Local SDE 动作管配置（以当前参考加速度 a0 为锚点，lookahead=0.10s）
+sde_hidden_dim: 128
+sde_lookahead_dt: 0.10
+sde_rho: 1.0
+sde_sigma_init: 1.0
+sde_gain_min: 0.1
+sde_gain_max: 3.0
+sde_beta: 0.2
+sde_diffusion_mode: learned  # zero / fixed / learned
+sde_terminal_mode: jvp       # jvp / zero_jvp
+sde_cost_quantile: 0.5
+sde_cost_drift_weight: 0.5
+sde_cost_diff_weight: 0.5
+sde_anchor_noise_std: 0.0
+sde_anchor_noise_prob: 0.5
+sde_anchor_decay: 0.0
+
+# 联合损失外层权重
+lambda_mf: 0.5
+lambda_distill: 0.0
+trajectory_weight: 1.0
+trajectory_weighting: harmonic
+score_weight: 1.0
+lambda_sde_drift: 1.0
+lambda_sde_diff: 0.2
+lambda_sde_follow: 0.5
+
+# 评分系统内部权重
+lambda_rank: 0.1
+lambda_safe: 0.5
+lambda_safe_rank: 0.1
+tau_plan: 0.2
+tau_rank: 0.2
+tau_safe: 0.2
+
+progress_bar: true
+wandb_project: AERO-SDEMeanFlow
+wandb_mode: disabled
+wandb_log_interval: 10

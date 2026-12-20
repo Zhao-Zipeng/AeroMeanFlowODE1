@@ -23,6 +23,8 @@ TRAJECTORY_LOSSES = frozenset(("trajectory_component/smooth", "trajectory_compon
 # MeanFlow 为 7 项 train + 7 项 val；这里只控制上传范围，不控制损失计算或本地记录。
 CORE_LOSSES = {
     "meanflow": frozenset(("meanflow_total", "meanflow", "trajectory", "score_system")) | TRAJECTORY_LOSSES,
+    "sde_meanflow": frozenset(("meanflow_total", "meanflow", "trajectory", "score_system",
+                               "sde_drift", "sde_diff", "sde_follow", "sde_sigma_mean")) | TRAJECTORY_LOSSES,
     "distill": frozenset(("student_total", "fm", "distill", "trajectory", "score_system")) | TRAJECTORY_LOSSES,
 }
 

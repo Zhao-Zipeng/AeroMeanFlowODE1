@@ -641,6 +641,12 @@ def build_planner_command(cfg: dict[str, Any], spec: TrialSpec, checkpoint: Path
             "--world-frame", str(planner.get("world_frame", "world")),
             "--visualize", str(int(bool(cfg["runtime"].get("use_rviz", False)))),
             "--verbose", "1"]
+        if planner.get("deterministic_sde", False):
+            command.append("--deterministic-sde")
+        if float(planner.get("safety_cost_weight", 0.0)) > 0.0:
+            command += ["--safety-cost-weight", str(planner["safety_cost_weight"])]
+        if float(planner.get("vertical_penalty_weight", 0.0)) > 0.0:
+            command += ["--vertical-penalty-weight", str(planner["vertical_penalty_weight"])]
         if planner.get("plan_from_reference", False):
             command.append("--plan-from-reference")
         if planner.get("fixed_height_m") is not None:
@@ -997,7 +1003,15 @@ def main(argv=None, *, default_config=DEFAULT_CONFIG, student_only=False) -> int
     parser.add_argument("--startup-timeout", type=float, help="规划器启动至首次运动的等待上限，默认 180 s")
     parser.add_argument("--num-samples", type=int, help="Student 每 primitive 的采样数")
     parser.add_argument("--noise-mode", choices=("fresh", "fixed"))
+    parser.add_argument("--deterministic-sde", action="store_true", default=None,
+                        help="使用 SDE Student 的确定性推理模式")
+    parser.add_argument("--safety-cost-weight", type=float, default=None,
+                        help="可选：Student 选优叠加 c_safe 权重 alpha（默认 0.0）")
+    parser.add_argument("--vertical-penalty-weight", type=float, default=None,
+                        help="可选：Student 选优高度偏离惩罚权重 beta_z（默认 0.0）")
     parser.add_argument("--seed", type=int, help="实验基础种子；各 scene/map/trial 派生独立种子")
+    parser.add_argument("--max-preflight-retries", type=int, default=None,
+                        help="未正常启动（preflight_unstable/startup_failure/rosbag_process_exit）时的自动重试次数")
     parser.add_argument("--flow-checkpoint", type=Path, help=argparse.SUPPRESS if student_only else "legacy Flow weights")
     parser.add_argument("--cost-checkpoint", type=Path, help=argparse.SUPPRESS if student_only else "legacy CostHead weights")
     parser.add_argument("--selection-policy", choices=(
@@ -1032,7 +1046,8 @@ def main(argv=None, *, default_config=DEFAULT_CONFIG, student_only=False) -> int
         cfg["planner"]["cost_checkpoint"] = str(args.cost_checkpoint)
     if args.selection_policy is not None:
         cfg["planner"]["selection_policy"] = args.selection_policy
-    for name in ("device", "num_samples", "noise_mode"):
+    for name in ("device", "num_samples", "noise_mode", "deterministic_sde",
+                 "safety_cost_weight", "vertical_penalty_weight"):
         if getattr(args, name) is not None:
             cfg["planner"][name] = getattr(args, name)
     for flag, key in (("flight_timeout", "timeout_sec"), ("startup_timeout", "startup_timeout_sec")):
@@ -1043,11 +1058,17 @@ def main(argv=None, *, default_config=DEFAULT_CONFIG, student_only=False) -> int
             raise ValueError(f"flight.{key} 必须是有限正数")
     if args.seed is not None:
         cfg["experiment"]["seed"] = args.seed
+    if args.max_preflight_retries is not None:
+        if args.max_preflight_retries < 0:
+            raise ValueError("max-preflight-retries must be non-negative")
+        cfg["runtime"]["max_preflight_retries"] = args.max_preflight_retries
     if args.rviz:
         cfg["runtime"]["use_rviz"] = True
     planner_mode = str(cfg["planner"].get("mode", "baseline"))
     if planner_mode not in ("baseline", "flow", "student") or (student_only and planner_mode != "student"):
         raise ValueError("新入口要求 planner.mode=student；旧入口支持 baseline/flow/student")
+    if planner_mode != "student" and cfg["planner"].get("deterministic_sde", False):
+        parser.error("--deterministic-sde requires planner.mode=student")
     if planner_mode == "student":
         validate_student_config(cfg)
         if any(value is not None for value in (args.num_experts, args.flow_checkpoint, args.cost_checkpoint, args.selection_policy)):
@@ -1120,7 +1141,15 @@ def main(argv=None, *, default_config=DEFAULT_CONFIG, student_only=False) -> int
                 print(f"[{index}/{len(plan)}] skip {key}")
                 continue
             print(f"[{index}/{len(plan)}] {spec.scene} map={spec.map_index} trial={spec.trial_id}: {spec.start} -> {spec.goal}", flush=True)
+            max_retries = int(cfg["runtime"].get("max_preflight_retries", 0))
+            retryable = ("preflight_unstable", "startup_failure", "rosbag_process_exit")
             row = launch_trial(cfg, monitor, spec, checkpoint, output)
+            for attempt in range(1, max_retries + 1):
+                if row.get("status") not in retryable:
+                    break
+                print(f"[{index}/{len(plan)}] {spec.scene} map={spec.map_index} trial={spec.trial_id} "
+                      f"status={row.get('status')}，自动重试 ({attempt}/{max_retries})", flush=True)
+                row = launch_trial(cfg, monitor, spec, checkpoint, output)
             rows.append(row)
             # Persist completed flight results before optional GUI work, so an
             # interruption during screenshot capture never loses a finished trial.

@@ -11,6 +11,7 @@ import torch
 
 from config.config import cfg
 from policy.aero_flow_network import AeroFlowNetwork
+from policy.models.temporal_memory import TemporalFeatureCache
 from policy.poly_solver import Poly5Solver, Polys5Solver
 
 
@@ -110,19 +111,40 @@ class StudentPlanner:
     当前不支持改变执行速度缩放；如需换尺度，必须另行验证时空变换与闭环性能。
     """
 
-    def __init__(self, policy, num_samples=8, seed=0, noise_mode="fresh"):
+    def __init__(self, policy, num_samples=8, seed=0, noise_mode="fresh", deterministic_sde=False,
+                 safety_cost_weight=0.0, vertical_penalty_weight=0.0):
         if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1:
             raise ValueError("num_samples 必须为正整数")
         if noise_mode not in ("fresh", "fixed"):
             raise ValueError("noise_mode must be fresh or fixed")
+        if deterministic_sde and policy.method != "sde_meanflow":
+            raise ValueError("deterministic_sde requires an sde_meanflow checkpoint")
+        self.safety_cost_weight = float(safety_cost_weight)
+        self.vertical_penalty_weight = float(vertical_penalty_weight)
+        if not np.isfinite(self.safety_cost_weight) or self.safety_cost_weight < 0.0:
+            raise ValueError("safety_cost_weight 必须为有限非负数")
+        if not np.isfinite(self.vertical_penalty_weight) or self.vertical_penalty_weight < 0.0:
+            raise ValueError("vertical_penalty_weight 必须为有限非负数")
         self.policy = policy.requires_grad_(False).eval()
         self.device = next(policy.parameters()).device
         self.num_samples, self.noise_mode = num_samples, noise_mode
+        self.deterministic_sde = deterministic_sde
         # 节点使用自己的 RNG；相同种子重启得到相同噪声序列，但不保证闭环轨迹逐位一致。
         self.generator = torch.Generator(device=self.device).manual_seed(seed)
         self.fixed_noise = None
+        self.fixed_sde_noise = None
         self.height, self.width = int(cfg["image_height"]), int(cfg["image_width"])
         self.duration = policy.state_transform.lattice_primitive.segment_time
+        self.temporal_cache = (
+            TemporalFeatureCache(policy.temporal_frames, pos_scale=float(cfg["radio_range"]),
+                                 min_keyframe_dt=0.095)
+            if getattr(policy, "temporal_frames", 1) > 1 else None
+        )
+
+    def reset_memory(self):
+        """清空多帧在线 FIFO 特征队列（在新目标或新 episode 重置时调用）。"""
+        if self.temporal_cache is not None:
+            self.temporal_cache.reset()
 
     @classmethod
     def load(cls, checkpoint, device="cuda:0", **kwargs):
@@ -138,8 +160,9 @@ class StudentPlanner:
         return cls(policy, **kwargs)
 
     @torch.inference_mode()
-    def plan(self, depth, physical_state, return_all=True):
-        """depth [1,1,H,W]、physical_state [1,9]；返回 CPU 数组，复制同时完成 CUDA 同步。"""
+    def plan(self, depth, physical_state, world_pos=None, rotation_wc=None, goal_z=None,
+             timestamp=None, return_all=True):
+        """depth [1,1,H,W]、physical_state [1,9]；多帧模型或高度惩罚选优需传入 world_pos/rotation_wc。"""
         depth = torch.as_tensor(depth, device=self.device, dtype=torch.float32)
         state = torch.as_tensor(physical_state, device=self.device, dtype=torch.float32)
         if depth.shape != (1, 1, self.height, self.width) or state.shape != (1, 9):
@@ -147,14 +170,57 @@ class StudentPlanner:
         if not torch.isfinite(depth).all() or not torch.isfinite(state).all():
             raise ValueError("非有限的网络输入")
         # fixed 复用噪声但仍使用每帧新观测；它不会把模型输出或飞行轨迹固定住。
-        if self.noise_mode == "fixed" and self.fixed_noise is not None:
+        # JVP 终点依赖 9 维 z；确定模式在各帧复用同一组 z，保留每个方向的候选差异。
+        reuse_noise = self.noise_mode == "fixed" or self.deterministic_sde
+        if reuse_noise and self.fixed_noise is not None:
             noise = self.fixed_noise
         else:
-            noise = torch.randn(1, 15, self.num_samples, 9, device=self.device, generator=self.generator)
-            if self.noise_mode == "fixed":
+            noise = torch.randn(1, 15, self.num_samples, 9, device=self.device,
+                                dtype=depth.dtype, generator=self.generator)
+            if reuse_noise:
                 self.fixed_noise = noise
-        # 一次调用输出候选、成本与选中终端；Teacher 分支虽在权重中，但此路径不执行。
-        result = self.policy.inference(depth, state, noise=noise)
+        sde_noise = None
+        if self.policy.method == "sde_meanflow" and not self.deterministic_sde:
+            sde_noise = self.fixed_sde_noise if self.noise_mode == "fixed" else None
+            if sde_noise is None:
+                sde_noise = torch.randn(1, 15, self.num_samples, 3, device=self.device,
+                                        dtype=depth.dtype, generator=self.generator)
+                if self.noise_mode == "fixed":
+                    self.fixed_sde_noise = sde_noise
+        # 多帧模式：每步仅编码当前单帧 1 次，压入 FIFO 特征队列后聚合历史时空上下文。
+        if self.temporal_cache is not None:
+            if world_pos is None or rotation_wc is None:
+                raise ValueError("Multi-frame StudentPlanner.plan requires world_pos [3] and rotation_wc [3,3]")
+            pos_t = torch.as_tensor(world_pos, device=self.device, dtype=torch.float32)
+            rot_t = torch.as_tensor(rotation_wc, device=self.device, dtype=torch.float32)
+            if pos_t.shape != (3,) or rot_t.shape != (3, 3) or not (torch.isfinite(pos_t).all() and torch.isfinite(rot_t).all()):
+                raise ValueError("Invalid world_pos/rotation_wc for multi-frame temporal memory")
+            single_feat = self.policy.encode_single_frame(depth)
+            frame_feats, rel_pose, valid_mask = self.temporal_cache.push_and_assemble(
+                single_feat, pos_t, rot_t, timestamp=timestamp)
+            fused_feat = self.policy.temporal_memory(frame_feats, rel_pose, valid_mask)
+            condition = self.policy.condition_from_depth_feature(fused_feat, state)
+            pred = self.policy.forward_from_condition(
+                condition, state, noise=noise, sde_noise=sde_noise,
+                deterministic_sde=self.deterministic_sde)
+            result = self.policy.select_from_prediction(
+                pred,
+                safety_cost_weight=self.safety_cost_weight,
+                vertical_penalty_weight=self.vertical_penalty_weight,
+                world_pos=world_pos, rotation_wc=rotation_wc, goal_z=goal_z)
+        elif self.policy.method == "sde_meanflow":
+            result = self.policy.inference(
+                depth, state, noise=noise, sde_noise=sde_noise,
+                deterministic_sde=self.deterministic_sde,
+                safety_cost_weight=self.safety_cost_weight,
+                vertical_penalty_weight=self.vertical_penalty_weight,
+                world_pos=world_pos, rotation_wc=rotation_wc, goal_z=goal_z)
+        else:
+            result = self.policy.inference(
+                depth, state, noise=noise,
+                safety_cost_weight=self.safety_cost_weight,
+                vertical_penalty_weight=self.vertical_penalty_weight,
+                world_pos=world_pos, rotation_wc=rotation_wc, goal_z=goal_z)
         index = int(result["selected_index"].item())
         # 可视化时只对 raw e 解码所有候选；selected_terminal 本身绝不再次解码。
         candidates = (self.policy.state_transform.pred_to_endstate_flow(result["e"])
@@ -170,12 +236,19 @@ class StudentPlanner:
                 "selected_raw_oor": bool((selected_raw.abs() > 1).any().item())}
 
     def warm_up(self):
-        """预热不消费正式飞行噪声序列；零物理状态、全量程深度仅用于离线推理。"""
-        # 预热可能初始化 GPU 算子；先保存再恢复 RNG，避免预热次数改变正式测试噪声。
-        rng, fixed = self.generator.get_state(), self.fixed_noise
+        """预热不消费正式飞行噪声序列，也不将全 1 预热帧残留进多帧历史队列。"""
+        rng = self.generator.get_state()
+        fixed, fixed_sde = self.fixed_noise, self.fixed_sde_noise
+        saved_cache = self.temporal_cache.snapshot() if self.temporal_cache is not None else None
         try:
+            kwargs = (
+                {"world_pos": np.zeros(3, np.float32), "rotation_wc": np.eye(3, dtype=np.float32)}
+                if self.temporal_cache is not None else {}
+            )
             return self.plan(np.ones((1, 1, self.height, self.width), np.float32),
-                             np.zeros((1, 9), np.float32))
+                             np.zeros((1, 9), np.float32), **kwargs)
         finally:
             self.generator.set_state(rng)
-            self.fixed_noise = fixed
+            self.fixed_noise, self.fixed_sde_noise = fixed, fixed_sde
+            if self.temporal_cache is not None and saved_cache is not None:
+                self.temporal_cache.restore(saved_cache)

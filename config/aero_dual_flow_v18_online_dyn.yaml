@@ -1,0 +1,104 @@
+# AeroDualFlow V18（治本破局版：在线动力学随机化 + 干净物理 Critic + 高度防撞顶 + soft_tanh + Group-DRO + K=16）
+# 直击 V7(82.9%) / V16(77.6%) / V17(84.0%) 卡在 84% 天花板的全部 4 个根因：
+#   1) online_state_randomization=true (prob=0.85)：
+#      - 离线 L_mf / L_drift_off / L_diff_off 仍在缓存 state 上监督，维持多模态骨架；
+#      - 在线 ESDF 轨迹梯度与 Critic 回归每步重新随机采样 (vel_b, acc_b, goal_b)，
+#        100 epoch 将有效动力学组合从 36 万扩展至 ~3600 万（对齐 YopoDROMoE_98，彻底消灭 8 倍过拟合！）
+#   2) 恢复干净物理 ESDF 尺度：safety_cost_scale=1.0 + score_underestimate_weight=1.25 + critic_dropout=0.05，
+#      修复 V15/V16/V17 因放大安全代价长尾尖峰导致的 Critic 排序崩塌（把 Spearman 从 0.685 拉回 >0.85！）
+#   3) vertical_goal_weight=0.35 + vertical_goal_deadzone_m=1.5：
+#      ±1.5m 高度自由区完全不限制 3D 越障，超出则平滑拉回，直接堵死 V17 12 次（inclines_map1 8/9）撞 6.5m 顶棚！
+#   4) 保留已验证有效的 soft_tanh(margin=0.60) + Group-DRO + K=16，同时降低旧 MoE_27 离线模仿牵制。
+
+method: sde_meanflow
+initialization: aero_only
+aero_checkpoint: saved/YopoDROMoE_27/epoch150.pth
+
+# 单帧表征升级
+depth_input_mode: log_metric
+backbone_mode: full
+backbone_train_bn: true
+use_multiscale_depth: true
+use_spatial_context: true
+decoupled_critic: true
+critic_dropout: 0.05
+
+# 核心升级 1：在线动力学状态/目标随机化（对齐 YOPO 的 3600 万组合泛化能力）
+online_state_randomization: true
+online_state_prob: 0.85
+
+# 核心升级 2：干净物理尺度 + 温和保守 Critic（高 Spearman + 低 SmoothL1）
+safety_cost_scale: 1.0
+score_underestimate_weight: 1.25
+
+# 核心升级 3：训练期高度安全防线（堵死 6.5m 顶棚盲区撞击，±1.5m 内零惩罚）
+vertical_goal_weight: 0.35
+vertical_goal_deadzone_m: 1.5
+
+# 核心升级 4：C^2 光滑有界输出映射 + 4 环境 Group-DRO
+output_bound_mode: soft_tanh
+output_bound_margin: 0.60
+lambda_oor: 0.25
+oor_margin: 0.90
+use_group_dro: true
+dro_step_size: 0.01
+dro_num_groups: 4
+dro_min_weight: 0.05
+
+# 观测噪声鲁棒性 + 辅助边缘重建（部署零开销）
+depth_noise_std: 0.015
+depth_dropout_prob: 0.02
+state_vel_noise_std: 0.15
+lambda_edge_aux: 0.10
+edge_aux_sobel_weight: 1.0
+
+# 100 epoch 从头训练（对齐 YopoDROMoE_98 预算，~13.5 小时）
+epochs: 100
+batch_size: 64
+num_workers: 4
+k_train: 16
+k_eval: 16
+student_lr: 3.0e-4
+backbone_lr: 5.0e-5
+weight_decay: 1.0e-4
+lr_schedule: cosine
+lr_min_ratio: 0.05
+lr_warmup_steps: 2000
+ema_decay: 0.999
+
+# 损失权重：强化在线 ESDF 规划与 Critic，减轻旧 MoE_27 静态缓存拉扯
+trajectory_weighting: harmonic
+trajectory_weight: 2.0
+score_weight: 1.5
+lambda_rank: 0.20
+lambda_safe: 0.30
+lambda_safe_rank: 0.15
+lambda_mf: 0.20
+lambda_sde_drift: 0.30
+lambda_sde_diff: 0.20
+lambda_sde_follow: 0.80
+
+sde_hidden_dim: 128
+sde_lookahead_dt: 0.10
+sde_rho: 1.0
+sde_sigma_init: 1.0
+sde_gain_min: 0.1
+sde_gain_max: 3.0
+sde_beta: 0.2
+sde_diffusion_mode: learned
+sde_terminal_mode: jvp
+sde_cost_quantile: 0.5
+sde_cost_drift_weight: 0.5
+sde_cost_diff_weight: 0.5
+sde_anchor_noise_std: 0.5
+sde_anchor_noise_prob: 0.5
+sde_anchor_decay: 0.5
+
+best_selection_metric: safety_score_guarded
+save_interval: 20
+log_interval: 250
+eval_interval: 2500
+gradient_interval: 5000
+wandb_mode: online
+wandb_project: AERO-DualFlow
+wandb_run_name: AeroDualFlow_V18_online_dyn_k16

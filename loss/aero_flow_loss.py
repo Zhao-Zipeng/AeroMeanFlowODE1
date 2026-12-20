@@ -31,7 +31,7 @@ def fm_dimension_losses(details, valid):
     return {f"fm_dimension/{name}": value for name, value in zip(DIMENSIONS, values)}
 
 
-def student_objective(prediction, teacher_e, costs, configuration):
+def student_objective(prediction, teacher_e, costs, configuration, obs_weights=None):
     """共享轨迹/评分定义；teacher_e=None 时仅返回轨迹和评分目标，供 MeanFlow 复用。
 
     提供 teacher_e 时保留原 raw normalized 9D 蒸馏；回归 reduction 均为 mean。
@@ -55,18 +55,34 @@ def student_objective(prediction, teacher_e, costs, configuration):
                if teacher_e is not None else prediction["e"].new_zeros(()))
     # 轨迹项保留 J -> e -> 生成 head 的梯度，直接优化生成的 t=1 候选。
     if configuration.trajectory_weighting == "harmonic":
-        trajectory, plan_details = detached_harmonic_planning_loss(costs["total"], valid)
+        trajectory, plan_details = detached_harmonic_planning_loss(
+            costs["total"], valid, obs_weights=obs_weights)
     else:
         trajectory, plan_details = detached_softmin_planning_loss(
-            costs["total"], valid, tau_plan=configuration.tau_plan)
+            costs["total"], valid, tau_plan=configuration.tau_plan, obs_weights=obs_weights)
     # 两种轨迹权重均只在每个 primitive 的 K 维归一化；ranking 在全部 15*K 上归一化。
     # label 的 detach 只切断标签端。c -> shared_trunk 的梯度保持开启。
     total_label = costs["total"].detach()
     safety_label = costs["components"]["safe"].detach()
     # safe 已乘原 YOPOLoss 的 wc 与速度换算系数，不能在这里再乘一次 wc。
     # 回归 c 与真实 J：小误差近似二次损失，大误差近似线性，降低极端成本的影响。
-    score = F.smooth_l1_loss(prediction["c"][valid], total_label[valid])
-    safety = F.smooth_l1_loss(prediction["c_safe"][valid], safety_label[valid])
+    # 当 score_underestimate_weight > 1.0 时，对 pred < target（低估碰撞/轨迹风险）加重惩罚，原生抑制 120 候选乐观偏置。
+    under_w = float(getattr(configuration, "score_underestimate_weight", 1.0))
+    c_pred, c_true = prediction["c"][valid], total_label[valid]
+    cs_pred, cs_true = prediction["c_safe"][valid], safety_label[valid]
+    score_elem = F.smooth_l1_loss(c_pred, c_true, reduction="none")
+    safety_elem = F.smooth_l1_loss(cs_pred, cs_true, reduction="none")
+    if under_w != 1.0:
+        score_elem = score_elem * torch.where(c_pred < c_true, c_pred.new_tensor(under_w), c_pred.new_tensor(1.0))
+        safety_elem = safety_elem * torch.where(cs_pred < cs_true, cs_pred.new_tensor(under_w), cs_pred.new_tensor(1.0))
+    if obs_weights is not None:
+        w_cand = obs_weights.to(c_pred.dtype)[:, None, None].expand_as(prediction["c"])[valid]
+        w_sum = w_cand.sum().clamp_min(1e-8)
+        score = (score_elem * w_cand).sum() / w_sum
+        safety = (safety_elem * w_cand).sum() / w_sum
+    else:
+        score = score_elem.mean()
+        safety = safety_elem.mean()
     # 排序监督关注候选之间谁更好；回归关注成本数值，两者共同训练 c。
     ranking, rank_details = listwise_ranking_cross_entropy(
         prediction["c"], total_label, valid, configuration.tau_rank)
@@ -118,7 +134,12 @@ def student_objective(prediction, teacher_e, costs, configuration):
     else:
         # Direct MeanFlow training shares precisely the same planning/score definition.
         del terms["distill"], terms["weighted/distill"]
+    obs_prim = plan_details["primitive_plan_loss"].detach()
+    obs_valid_mask = plan_details["primitive_valid"]
+    obs_plan_loss = (obs_prim.masked_fill(~obs_valid_mask, 0.0).sum(-1)
+                     / obs_valid_mask.sum(-1).clamp_min(1))
     details = {"plan_weights": plan_details["plan_weights"],
+               "obs_plan_loss": obs_plan_loss,
                "score_label": total_label, "safety_label": safety_label,
                "ranking_target": rank_details["true_ranking_target"]}
     return total, terms, details
